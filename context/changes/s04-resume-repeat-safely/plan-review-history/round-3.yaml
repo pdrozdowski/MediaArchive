@@ -1,0 +1,177 @@
+schema_version: 1
+change_id: s04-resume-repeat-safely
+review_round: 3
+plan_path: context/changes/s04-resume-repeat-safely/plan.yaml
+plan_digest: a0e9c92593e971a2692473f576ff96506ed47e05c45a9daee2108ddc41550ccc
+verdict: changes_required
+sources:
+  roadmap: context/foundation/roadmap.yaml
+  prd: context/foundation/prd.yaml
+  research: context/changes/s04-resume-repeat-safely/research.yaml
+requirement_coverage:
+- ref: FR-008
+  assessment: covered
+  scoped_obligation: Preserve completed processing results and resume after correction
+    or interruption without restarting.
+  tasks:
+  - T-01
+  - T-02
+  - T-04
+  verification:
+  - V-01
+  evidence: PRD FR-008, US-01 recovery criteria; plan manifest, resume flow and end-to-end
+    checks.
+- ref: FR-013
+  assessment: covered
+  scoped_obligation: Repeat and resume without duplicate media, loss or corruption;
+    resolve uncertain archive work without assuming its outcome.
+  tasks:
+  - T-01
+  - T-02
+  - T-03
+  - T-04
+  verification:
+  - V-02
+  evidence: PRD FR-013, US-02; plan per-item state, hashes, archive intent, idempotent
+    catalog and tests.
+- ref: US-01
+  assessment: covered
+  scoped_obligation: Recover extraction and archive failures while preserving source
+    hierarchy and distinct metadata; cleanup/report behavior is outside S-04.
+  tasks:
+  - T-01
+  - T-02
+  - T-03
+  - T-04
+  verification:
+  - V-01
+  - V-02
+  evidence: PRD US-01 recovery acceptance; S-04 done_when and plan automated interruption
+    checks.
+- ref: US-02
+  assessment: covered
+  scoped_obligation: After restart retain catalog and completed results, and recover
+    uncertain operations safely. Cloud cleanup retry details are outside S-04 implementation.
+  tasks:
+  - T-02
+  - T-03
+  - T-04
+  verification:
+  - V-02
+  evidence: PRD US-02 and business rules; plan re-read and reverify catalog/archive
+    state.
+- ref: NFR-003
+  assessment: covered
+  scoped_obligation: Safe repeatability and recovery without duplicate media or archive/catalog
+    corruption.
+  tasks:
+  - T-01
+  - T-02
+  - T-03
+  - T-04
+  verification:
+  - V-01
+  - V-02
+  evidence: PRD NFR-003; plan failure semantics and repeat/resume verification.
+acceptance_checks:
+- task_id: T-01
+  criterion_index: 0
+  assessment: pass
+  given: A new batch root or a batch interrupted before/within staging, with one failed
+    input and other completed items.
+  when: Initialize or resume using the same ordered source paths and archive root;
+    correct the failed cause.
+  then: An empty unmanifested root initializes, nonempty unmanifested or malformed
+    roots fail safely, and completed items remain verified while incomplete items
+    resume.
+- task_id: T-01
+  criterion_index: 1
+  assessment: pass
+  given: A staged item with persisted manifest intent, interrupted before/after publication,
+    or a matching unowned target.
+  when: Resume staging.
+  then: Only intent-owned files matching expected bytes are accepted; unowned collisions
+    and uncertain files remain untouched and are reported.
+- task_id: T-01
+  criterion_index: 2
+  assessment: pass
+  given: ZIP and folder inputs with injected interruption, a failed incomplete item
+    needing correction, and a changed completed item.
+  when: Restart staging after correcting the failed cause.
+  then: Completed items remain, the incomplete item proceeds, and changed completed
+    inputs, unsafe paths, malformed state and matching unowned collisions fail without
+    source loss.
+- task_id: T-02
+  criterion_index: 0
+  assessment: pass
+  given: Archive intent and complete, partial or unrelated destination.
+  when: Resume archive integration.
+  then: A matching owned target is hash verified and reused; partial or unowned targets
+    are preserved and reported.
+- task_id: T-02
+  criterion_index: 1
+  assessment: pass
+  given: Verified archive media and an existing catalog; interruption before or after
+    catalog publication, or unreadable catalog/candidate.
+  when: Resume integration.
+  then: Prior catalog records survive; successful associations are persisted incrementally;
+    invalid state fails closed.
+- task_id: T-02
+  criterion_index: 2
+  assessment: pass
+  given: Injected stop before/during copy, after verification, or around catalog save.
+  when: Correct the failure and resume.
+  then: Actual archive hashes match their sources, valid associations are retained,
+    and source files and prior catalog remain intact.
+- task_id: T-03
+  criterion_index: 0
+  assessment: pass
+  given: Repeated unchanged source, distinct source with identical bytes, or same
+    source with changed content/metadata.
+  when: Integrate after restart.
+  then: Identical repeat adds no association, distinct source retains its own metadata
+    record, and conflicting same-source state fails visibly.
+- task_id: T-03
+  criterion_index: 1
+  assessment: pass
+  given: Version 1 catalog, duplicate sources with distinct sidecars, changed input
+    or damaged candidate.
+  when: Run automated repeat/resume tests.
+  then: Source associations remain attributable, invalid candidates and conflicts
+    fail safely, and duplicate media files are not created.
+- task_id: T-04
+  criterion_index: 0
+  assessment: pass
+  given: Multi-input batch interrupted during staging and archive work.
+  when: Restart CLI, correct failures, resume and repeat.
+  then: Completed work remains and media files/catalog associations are not duplicated.
+- task_id: T-04
+  criterion_index: 1
+  assessment: partial
+  given: Implemented resume workflow and current CLI/data-model contracts.
+  when: Update contracts and execute scripts/test.ps1.
+  then: Contracts specify invocation, manifest ownership, identity and correction;
+    test script passes.
+  gap: The criterion combines documentation with script/test validation but only names
+    contract topics, not exact observable resume invocation, output, or exit behavior.
+    The CLI contract section needs a specific resume command and output contract by
+    implementation.
+findings:
+- id: R-04
+  severity: major
+  target: tasks.T-04.done_when[1]; design.contracts[0]
+  issue: The plan requires documenting resume invocation but does not specify what
+    the invocation is or its externally observable progress/result contract; current
+    contract also says nonzero on incomplete but not how operator selects the existing
+    staging root. An implementer cannot implement or verify the newly introduced resume
+    interface consistently.
+  required_fix: Specify the exact CLI resume invocation and required arguments, how
+    the existing batch root is selected, and the observable per-item pending/in-progress/verified
+    or failure output and exit status; assert these in the CLI acceptance check.
+  evidence: Plan design.contracts[0] says explicit resume using existing staging root
+    but leaves option shape and result contract unspecified; task T-04 requires documenting
+    resume invocation. Current context/contracts/cli-interface.md has no resume command.
+summary: 'The fixed-batch/per-item recovery semantics are consistent with the user
+  clarification and S-04 requirements. One major interface gap remains: CLI resume
+  selection and observable progress/result behavior are not defined, so implementation
+  and acceptance would be ambiguous.'

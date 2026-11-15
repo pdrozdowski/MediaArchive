@@ -1,0 +1,104 @@
+﻿schema_version: 1
+change_id: s04-resume-repeat-safely
+review_round: 5
+plan_path: context/changes/s04-resume-repeat-safely/plan.yaml
+plan_digest: 78b6e769813b045aa55cd8ed30518bd327c495b9b5f86a004b9cacb9586b00d9
+verdict: pass
+sources:
+  roadmap: context/foundation/roadmap.yaml
+  prd: context/foundation/prd.yaml
+  research: context/changes/s04-resume-repeat-safely/research.yaml
+requirement_coverage:
+  - ref: FR-008
+    assessment: covered
+    scoped_obligation: Preserve completed staging and archive results and allow correction and resumption after an interruption without restarting the batch.
+    tasks: [T-01, T-02, T-04]
+    verification: [V-01]
+    evidence: PRD FR-008 and US-01 recovery criteria; plan manifest, per-item state, resume flow, and restart verification.
+  - ref: FR-013
+    assessment: covered
+    scoped_obligation: Repeated and resumed archive work preserves results, avoids duplicate files and associations, and does not corrupt archived media or metadata; destructive cleanup operations are outside S-04.
+    tasks: [T-01, T-02, T-03, T-04]
+    verification: [V-02]
+    evidence: PRD FR-013 and US-02; plan ownership intents, hash reconciliation, idempotent catalog associations, and repeat tests.
+  - ref: US-01
+    assessment: covered
+    scoped_obligation: Resume extraction and archive work after correction while retaining hierarchy, media and source provenance; cleanup and batch reporting are outside this slice.
+    tasks: [T-01, T-02, T-03, T-04]
+    verification: [V-01, V-02]
+    evidence: PRD US-01 recovery and preservation acceptance; S-04 roadmap boundaries; plan interruption tests.
+  - ref: US-02
+    assessment: covered
+    scoped_obligation: Retain catalog and completed work across restart and recover uncertain archive operations without assuming success; cloud cleanup retry behavior is outside this slice.
+    tasks: [T-02, T-03, T-04]
+    verification: [V-02]
+    evidence: PRD US-02 and business rules; plan re-reads and re-verifies catalog and archive state, with retry/repeat cases.
+  - ref: NFR-003
+    assessment: covered
+    scoped_obligation: Repeat and resume safely without duplicate archive media or corruption of media or catalog metadata.
+    tasks: [T-01, T-02, T-03, T-04]
+    verification: [V-01, V-02]
+    evidence: PRD NFR-003; plan safe publication/reconciliation rules and interruption and repeat verification.
+acceptance_checks:
+  - task_id: T-01
+    criterion_index: 0
+    assessment: pass
+    given: Initial manifest publication is interrupted, a staging root is empty or nonempty without a manifest, state is malformed or configuration differs, or an incomplete input has been corrected while other work is completed.
+    when: Initialize or resume the batch with its fixed input order and archive root.
+    then: Empty pre-manifest state can initialize; invalid or nonempty unmanifested state and mismatched configuration fail safely; completed work is validated and retained while corrected incomplete inputs can be rescanned.
+  - task_id: T-01
+    criterion_index: 1
+    assessment: pass
+    given: A staging target with persisted intent interrupted before or after publication, or a matching target without manifest ownership.
+    when: Resume and validate intent and actual bytes.
+    then: Only matching intent-owned targets are accepted; matching unowned targets are rejected and uncertain files and sources remain intact.
+  - task_id: T-01
+    criterion_index: 2
+    assessment: pass
+    given: ZIP and folder staging interrupted around publication, corrected failed input, changed completed input, unsafe path, malformed state, or unowned collision.
+    when: Run the automated recovery cases and resume after correction.
+    then: Completed input work remains verified and incomplete work proceeds; changed completed inputs and invalid/unsafe/unowned state fail without source loss.
+  - task_id: T-02
+    criterion_index: 0
+    assessment: pass
+    given: Persisted archive intent with a matching complete target, partial target, or unrelated occupied target.
+    when: Resume archive integration.
+    then: The owned matching target is independently rehashed and reused; partial and unowned targets are reported for manual correction and preserved without overwrite.
+  - task_id: T-02
+    criterion_index: 1
+    assessment: pass
+    given: Verified media and an existing catalog, with interruption before or after catalog publication, unreadable catalog, or changed archive candidate.
+    when: Resume integration after restart.
+    then: Prior catalog records remain intact, successful source associations are published incrementally, and unreadable or inconsistent state fails closed.
+  - task_id: T-02
+    criterion_index: 2
+    assessment: pass
+    given: Injected interruption before/during copy, after verification, or before/after catalog save.
+    when: Correct the cause and resume.
+    then: Archive bytes hash to the source; valid associations are retained; original sources and prior catalog remain intact.
+  - task_id: T-03
+    criterion_index: 0
+    assessment: pass
+    given: An unchanged source repeated after restart, a distinct source with identical bytes, or the same source with conflicting content or metadata.
+    when: Integrate the batch again.
+    then: The unchanged source association is not duplicated, the distinct source retains its own record, and same-source conflicts fail visibly without overwriting metadata.
+  - task_id: T-03
+    criterion_index: 1
+    assessment: pass
+    given: A version 1 catalog, duplicate sources with distinct sidecars, changed input/metadata, same-name collision, or corrupted verified candidate.
+    when: Repeat or resume the workflow under automated tests.
+    then: Source provenance remains attributable; conflicts and invalid candidates fail safely; no duplicate media file is created.
+  - task_id: T-04
+    criterion_index: 0
+    assessment: pass
+    given: A multi-input batch interrupted during staging and archive work.
+    when: Restart the CLI, resume after correction, and repeat the batch.
+    then: Completed work remains available and media files and catalog associations are not duplicated.
+  - task_id: T-04
+    criterion_index: 1
+    assessment: pass
+    given: An existing manifest-bound staging root, fixed ordered input list and archive root.
+    when: Invoke `archive --resume <existing-staging-root> --input ... --archive-root <path>` and run the documented automated CLI check.
+    then: Per-item Pending/InProgress/Verified/Failed lines, batch status and exit codes 0/1/2 are asserted as specified; the solution test script passes.
+findings: []
+summary: The current plan digest matches the reviewed plan. S-04 scope is covered, recovery and repeat safety criteria have executable setup/action/result assertions, and the CLI resume contract has observable output and exit-code expectations. No findings remain.

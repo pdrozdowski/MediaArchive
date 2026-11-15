@@ -25,32 +25,47 @@ public sealed class ArchiveCatalogIntegrator
                 failures.Add(new("catalog-read-failed", $"Verified copy remains uncataloged: {copy.ArchivePath}", copy.InputPath, copy.RelativePath));
             return new(new(1, []), failures, warnings);
         }
-        var inputRoots = staging.Inputs.ToDictionary(i => Path.GetFullPath(i.InputPath), i => Path.GetFullPath(i.StagedRoot), OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-        var records = new List<ArchiveCatalogEntry>();
+        var inputRoots = staging.Inputs.ToDictionary(i => ArchiveCatalogStore.NormalizeInputPath(i.InputPath), i => Path.GetFullPath(i.StagedRoot), OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         foreach (var copy in copies.VerifiedCopies)
         {
             try
             {
-                var inspected = inspection.Items.Single(i => i.InputPath == copy.InputPath && i.RelativePath == copy.RelativePath);
-                var source = Path.GetFullPath(Path.Combine(inputRoots[Path.GetFullPath(copy.InputPath)], copy.RelativePath));
+                var sourceIdentity = ArchiveCatalogStore.SourceIdentity(copy.InputPath, copy.RelativePath);
+                var inspected = inspection.Items.Single(i => ArchiveCatalogStore.SameSourceIdentity(i.InputPath, i.RelativePath, sourceIdentity.InputPath, sourceIdentity.RelativePath));
+                var source = Path.GetFullPath(Path.Combine(inputRoots[sourceIdentity.InputPath], sourceIdentity.RelativePath));
                 var probe = _probe.Probe(source, inspected.MediaKind);
                 foreach (var message in probe.Diagnostics) warnings.Add(new("media-attribute-unknown", message, copy.InputPath, copy.RelativePath));
                 var attributes = probe.Attributes;
                 var unknowns = inspected.Unknowns.Concat(attributes.Unknowns(inspected.MediaKind)).Distinct().ToList();
-                records.Add(new(copy.InputPath, copy.RelativePath, Path.GetFileName(copy.RelativePath), inspected.MediaKind, inspected.Year, copy.ArchivePath, inspected.Sidecar?.Clone(), inspected.PreparedAtUtc, DateTimeOffset.UtcNow, new FileInfo(source).Length, copy.Sha256, attributes, unknowns));
+                var record = new ArchiveCatalogEntry(sourceIdentity.InputPath, sourceIdentity.RelativePath, Path.GetFileName(sourceIdentity.RelativePath), inspected.MediaKind, inspected.Year, Path.GetFullPath(copy.ArchivePath), inspected.Sidecar?.Clone(), inspected.PreparedAtUtc, DateTimeOffset.UtcNow, new FileInfo(source).Length, copy.Sha256, attributes, unknowns);
+                try
+                {
+                    var beforeSave = ArchiveCatalogStore.Read(archiveRoot);
+                    var existingRecord = ArchiveCatalogStore.FindSource(beforeSave, record.InputPath, record.RelativePath);
+                    if (existingRecord is not null)
+                    {
+                        if (!ArchiveCatalogStore.SameSourceRecord(existingRecord, record))
+                            throw new InvalidDataException($"Catalog source association conflicts with an existing record: '{record.InputPath}:{record.RelativePath}'.");
+                    }
+                    else
+                    {
+                        _save(archiveRoot, [record]);
+                    }
+
+                    // Treat publication as complete only after observing the persisted catalog again.
+                    var persisted = ArchiveCatalogStore.Read(archiveRoot);
+                    var savedRecord = ArchiveCatalogStore.FindSource(persisted, record.InputPath, record.RelativePath);
+                    if (savedRecord is null || !ArchiveCatalogStore.SameSourceRecord(savedRecord, record))
+                        throw new IOException($"Catalog publication could not be verified for '{record.InputPath}:{record.RelativePath}'.");
+                }
+                catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
+                {
+                    failures.Add(new("catalog-write-failed", $"Verified copy remains uncataloged: {ex.Message}", copy.InputPath, copy.RelativePath));
+                }
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
             {
                 failures.Add(new("catalog-item-failed", $"Verified copy remains uncataloged: {ex.Message}", copy.InputPath, copy.RelativePath));
-            }
-        }
-
-        if (records.Count > 0)
-        {
-            try { _save(archiveRoot, records); }
-            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
-            {
-                foreach (var record in records) failures.Add(new("catalog-write-failed", $"Verified copy remains uncataloged: {ex.Message}", record.InputPath, record.RelativePath));
             }
         }
         ArchiveCatalog catalog;

@@ -1,0 +1,96 @@
+﻿schema_version: 1
+change_id: s04-resume-repeat-safely
+status: complete
+source:
+  roadmap: context/foundation/roadmap.yaml
+  item_id: S-04
+  prd: context/foundation/prd.yaml
+  refs: [FR-008, FR-013, US-01, US-02, NFR-003]
+questions:
+  - id: Q-01
+    question: What existing state and platform facilities can support safe resumption and repetition of staging and archive integration?
+    why: Planning must distinguish completed work from partial or uncertain files without duplicating catalog associations or damaging existing media.
+    status: answered
+findings:
+  - id: F-01
+    question_id: Q-01
+    statement: Staging requires a new directory, records per-input results only in memory, and writes files directly with no overwrite; a failed input can leave partial output. The CLI stages anew on every archive invocation.
+    confidence: verified
+    evidence:
+      - kind: repository
+        reference: src/MediaArchive.Core/BatchStager.cs StageCore, CopyDirectory, ExtractZip; src/MediaArchive.CLI/Program.cs:40
+        note: Checked directory existence guard, input loop, direct writes, and CLI orchestration; BatchStagerTests.cs covers existing directories and injected failures.
+  - id: F-02
+    question_id: Q-01
+    statement: Archive copying freshly hashes catalog candidates, but an uncataloged destination is rejected even if a prior copy finished; interrupted copies can leave partial files. Catalog integration happens after the copy loop and can fail after verified files exist.
+    confidence: verified
+    evidence:
+      - kind: repository
+        reference: src/MediaArchive.Core/ArchiveCopier.cs Copy; src/MediaArchive.Core/ArchiveCatalogIntegrator.cs Integrate; tests/MediaArchive.Tests/ArchiveCopyFailureTests.cs:11
+        note: Checked candidate validation, destination existence guard, copy ordering, failure handling and injected partial-copy test.
+  - id: F-03
+    question_id: Q-01
+    statement: Catalog save appends all additions without an identity check. A repeat can reuse a verified media file but append another association for the same source; distinct sources with identical bytes must remain distinct.
+    confidence: verified
+    evidence:
+      - kind: repository
+        reference: src/MediaArchive.Core/ArchiveCatalog.cs Save; src/MediaArchive.Core/ArchiveCopier.cs Copy; context/contracts/data-model.md Verified archive and catalog
+        note: Checked concatenation, candidate verification and source-association contract.
+  - id: F-04
+    question_id: Q-01
+    statement: The existing catalog publishes a complete temporary JSON file using File.Move with overwrite; this is not a transaction across media, catalog and staging state. Microsoft documents that cross-volume moves are equivalent to copy followed by delete, and provides Flush(true) for flushing intermediate buffers; neither establishes a general power-loss guarantee for the workflow.
+    confidence: supported
+    evidence:
+      - kind: repository
+        reference: src/MediaArchive.Core/ArchiveCatalog.cs Save
+        note: Checked temporary file location and publication sequence.
+      - kind: primary_web
+        reference: https://learn.microsoft.com/en-us/dotnet/api/system.io.file.move?view=net-10.0
+        note: Checked overwrite and cross-volume move remarks.
+      - kind: primary_web
+        reference: https://learn.microsoft.com/en-us/dotnet/api/system.io.filestream.flush?view=net-10.0
+        note: Checked Flush(Boolean) documentation; no end-to-end crash durability claim is inferred.
+  - id: F-05
+    question_id: Q-01
+    statement: ZIP entries can be opened individually as streams; corrupt or unsupported entries can fail when read. Existing staging also validates unsafe paths, links and duplicate destinations, which a resume path must preserve.
+    confidence: supported
+    evidence:
+      - kind: primary_web
+        reference: https://learn.microsoft.com/en-us/dotnet/api/system.io.compression.ziparchiveentry.open?view=net-10.0
+        note: Checked entry stream and documented read failures.
+      - kind: repository
+        reference: src/MediaArchive.Core/BatchStager.cs ExtractZip; tests/MediaArchive.Tests/BatchStagerTests.cs
+        note: Checked existing path, link and collision validation and staging tests.
+options:
+  - topic: Recovery of prior work
+    candidates:
+      - name: Extend existing file-based staging and catalog with explicit recovery and verification
+        disposition: recommend
+        reason: Reuses existing SHA-256 validation, source associations and ZIP APIs while addressing partial files and publication gaps; requires a defined identity and reconciliation protocol.
+      - name: Repeat the existing commands unchanged
+        disposition: reject
+        reason: Existing staging rejects the old directory, uncataloged destinations block, and catalog additions are appended.
+recommendations:
+  - decision: Define stable batch and source identity, validate changed inputs and staged files, and reconcile interrupted copy and catalog publication before treating any item as complete.
+    basis: [F-01, F-02, F-03, F-05]
+    owner: plan
+  - decision: Plan interruption tests at staging writes, archive copy and verification, and catalog publication; cover repeated identical sources, distinct duplicate sources, changed inputs, and unrelated occupied destinations.
+    basis: [F-01, F-02, F-03, F-04, F-05]
+    owner: plan
+  - decision: Specify the supported interruption and durability boundary and test it; do not claim power-loss atomicity solely from the existing file move.
+    basis: [F-04]
+    owner: plan
+open_questions:
+  - question: What identity and input-change policy should distinguish a resumed batch from a new source occurrence, including changed or reordered inputs?
+    impact: Planning must define safe behavior for ambiguous or changed inputs without silently merging provenance.
+    blocking: false
+  - question: What interruption and durability boundary is expected, including process termination versus machine or power failure?
+    impact: Determines required persistence guarantees and verification scope; resolve in the plan interview if product expectations are unclear.
+    blocking: false
+handoff:
+  summary: Extend the current file-based workflow with explicit identity and conservative reconciliation; existing verification is useful but does not establish completion across staging, media and catalog writes.
+  do_not_assume:
+    - An existing destination is complete, owned by this batch, or safe to overwrite or delete.
+    - A matching hash alone identifies the same source association.
+    - File.Move makes the entire workflow durable or transactional.
+    - Future phone or cloud cleanup operations are implemented in this slice.

@@ -1,4 +1,6 @@
 using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text.Json;
 
 namespace MediaArchive.Core;
 
@@ -12,137 +14,411 @@ public sealed record BatchStagingResult(string StagingRoot, IReadOnlyList<BatchI
 /// <summary>Copies ZIP and directory inputs to isolated roots without modifying their sources.</summary>
 public sealed class BatchStager
 {
+    public const string ManifestFileName = ".mediaarchive-batch.json";
+    private const int ManifestVersion = 1;
     private readonly Action<string, string>? _beforeFileWrite;
+    private readonly Action<string>? _beforeInitialManifestPublish;
+    private readonly Action<string>? _afterTargetPublish;
+    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
     public BatchStager() { }
 
     internal BatchStager(Action<string, string> beforeFileWrite) => _beforeFileWrite = beforeFileWrite;
 
+    internal BatchStager(Action<string, string>? beforeFileWrite, Action<string>? beforeInitialManifestPublish, Action<string>? afterTargetPublish)
+    {
+        _beforeFileWrite = beforeFileWrite;
+        _beforeInitialManifestPublish = beforeInitialManifestPublish;
+        _afterTargetPublish = afterTargetPublish;
+    }
+
     public BatchStagingResult Stage(IEnumerable<string> inputs, string stagingParent, string archiveRoot, string stagingDirectoryName)
     {
         ArgumentNullException.ThrowIfNull(inputs);
         var supplied = inputs.ToArray();
-        try { return StageCore(supplied, stagingParent, archiveRoot, stagingDirectoryName); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException or NotSupportedException)
+        try
         {
-            var root = SafeFullPath(stagingParent, stagingDirectoryName);
-            var failures = supplied.Select(input => new BatchInputResult(input ?? "", "", false, ex.Message)).ToArray();
-            if (failures.Length == 0) failures = [new("", "", false, ex.Message)];
-            return new(root, failures);
+            var paths = NormalizeInputs(supplied);
+            var parent = Path.GetFullPath(stagingParent);
+            var archive = Path.GetFullPath(archiveRoot);
+            ValidateConfiguration(paths, parent, archive, stagingDirectoryName);
+            var staging = Path.Combine(parent, stagingDirectoryName);
+            if (Directory.Exists(staging) || File.Exists(staging))
+            {
+                if (!Directory.Exists(staging)) throw new IOException($"Staging path is not a directory: {staging}");
+                var manifestPath = Path.Combine(staging, ManifestFileName);
+                if (!File.Exists(manifestPath))
+                {
+                    if (Directory.EnumerateFileSystemEntries(staging).Any()) throw new IOException($"Staging directory already exists and is nonempty; no valid manifest: {staging}");
+                    var manifest = NewManifest(paths, archive);
+                    _beforeInitialManifestPublish?.Invoke(staging);
+                    SaveManifest(staging, manifest);
+                    return Process(staging, paths, archive, manifest);
+                }
+                var existing = ReadManifest(staging);
+                ValidateResume(existing, paths, archive);
+                return Process(staging, paths, archive, existing);
+            }
+
+            Directory.CreateDirectory(parent);
+            RejectReparseComponents(parent);
+            Directory.CreateDirectory(staging);
+            RejectReparseComponents(staging);
+            var initial = NewManifest(paths, archive);
+            _beforeInitialManifestPublish?.Invoke(staging);
+            SaveManifest(staging, initial);
+            return Process(staging, paths, archive, initial);
+        }
+        catch (Exception ex) when (IsExpectedFailure(ex))
+        {
+            return FailureResult(SafeFullPath(stagingParent, stagingDirectoryName), supplied, ex.Message);
         }
     }
 
-    private static string SafeFullPath(string parent, string name)
+    /// <summary>Resumes the fixed input order recorded in a staging manifest.</summary>
+    public BatchStagingResult Resume(IEnumerable<string> inputs, string stagingRoot, string archiveRoot)
     {
-        try { return Path.GetFullPath(Path.Combine(parent, name)); }
-        catch { return ""; }
+        ArgumentNullException.ThrowIfNull(inputs);
+        var supplied = inputs.ToArray();
+        try
+        {
+            var paths = NormalizeInputs(supplied);
+            var staging = Path.GetFullPath(stagingRoot);
+            var archive = Path.GetFullPath(archiveRoot);
+            RejectReparseComponents(staging);
+            RejectReparseComponents(archive);
+            if (!Directory.Exists(staging)) throw new DirectoryNotFoundException($"Staging root does not exist: {staging}");
+            var manifest = ReadManifest(staging);
+            ValidateResume(manifest, paths, archive);
+            return Process(staging, paths, archive, manifest);
+        }
+        catch (Exception ex) when (IsExpectedFailure(ex))
+        {
+            return FailureResult(SafeFullPath(stagingRoot), supplied, ex.Message);
+        }
     }
 
-    private BatchStagingResult StageCore(IEnumerable<string> inputs, string stagingParent, string archiveRoot, string stagingDirectoryName)
+    private BatchStagingResult Process(string staging, string[] paths, string archive, BatchManifest manifest)
     {
-        var sourcePaths = inputs.Select(Path.GetFullPath).ToArray();
-        if (sourcePaths.Length == 0) throw new ArgumentException("At least one input is required.", nameof(inputs));
-        var parent = Path.GetFullPath(stagingParent);
-        var archive = Path.GetFullPath(archiveRoot);
-        if (string.IsNullOrWhiteSpace(stagingDirectoryName) || Path.IsPathRooted(stagingDirectoryName) || stagingDirectoryName is "." or ".." || stagingDirectoryName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
-            throw new ArgumentException("A simple staging directory name is required.", nameof(stagingDirectoryName));
-        var staging = Path.Combine(parent, stagingDirectoryName);
-
-        foreach (var path in sourcePaths)
+        ValidatePreviouslyVerifiedFiles(staging, paths, manifest);
+        var results = new List<BatchInputResult>(paths.Length);
+        for (var index = 0; index < paths.Length; index++)
         {
-            if (!File.Exists(path) && !Directory.Exists(path)) throw new DirectoryNotFoundException($"Path does not exist: {path}");
-            RejectReparseComponents(path);
-        }
-        RejectReparseComponents(parent);
-        RejectReparseComponents(archive);
-        RejectReparseComponents(staging);
-        var allRoots = sourcePaths.Append(archive).Append(staging).ToArray();
-        for (var i = 0; i < allRoots.Length; i++)
-            for (var j = i + 1; j < allRoots.Length; j++)
-                if (Overlaps(allRoots[i], allRoots[j])) throw new IOException($"Input and destination paths overlap: {allRoots[i]} and {allRoots[j]}");
-        if (Directory.Exists(staging) || File.Exists(staging)) throw new IOException($"Staging directory already exists: {staging}");
-        Directory.CreateDirectory(parent);
-        Directory.CreateDirectory(staging);
-
-        var results = new List<BatchInputResult>();
-        for (var index = 0; index < sourcePaths.Length; index++)
-        {
-            var source = sourcePaths[index];
-            var destination = Path.Combine(staging, $"input-{index + 1:D4}");
+            var input = paths[index];
+            var rootRelative = $"input-{index + 1:D4}";
+            var destination = Path.Combine(staging, rootRelative);
+            var record = manifest.Inputs[index];
+            record.StagedRoot = rootRelative;
+            record.Error = null;
             try
             {
+                ValidateInputDestination(input, destination, staging, archive);
                 Directory.CreateDirectory(destination);
-                if (Directory.Exists(source)) CopyDirectory(source, destination);
-                else if (string.Equals(Path.GetExtension(source), ".zip", StringComparison.OrdinalIgnoreCase)) ExtractZip(source, destination);
+                if (Directory.Exists(input)) ProcessFolder(input, destination, record, staging, index);
+                else if (string.Equals(Path.GetExtension(input), ".zip", StringComparison.OrdinalIgnoreCase)) ProcessZip(input, destination, record, staging, index);
                 else throw new IOException("Input must be a ZIP file or extracted folder.");
-                results.Add(new(source, destination, true, null));
+                record.Completed = true;
+                record.Error = null;
+                SaveManifest(staging, manifest);
+                results.Add(new(input, destination, true, null));
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException)
+            catch (Exception ex) when (IsExpectedFailure(ex))
             {
-                results.Add(new(source, destination, false, ex.Message));
+                record.Completed = false;
+                record.Error = ex.Message;
+                SaveManifest(staging, manifest);
+                results.Add(new(input, destination, false, ex.Message));
             }
         }
         return new(staging, results);
     }
 
-    private void CopyDirectory(string source, string destination)
+    private void ProcessFolder(string source, string destination, BatchInputManifest input, string staging, int inputIndex)
     {
-        foreach (var entry in Directory.EnumerateFileSystemEntries(source))
+        var seen = new HashSet<string>(PathComparer);
+        ProcessFolderDirectory(source, source, destination, input, staging, inputIndex, seen);
+        EnsureCompletedFilesUnchanged(input, seen);
+    }
+
+    private void ProcessFolderDirectory(string sourceRoot, string current, string destination, BatchInputManifest input, string staging, int inputIndex, HashSet<string> seen)
+    {
+        foreach (var path in Directory.EnumerateFileSystemEntries(current))
         {
-            var attributes = File.GetAttributes(entry);
-            if ((attributes & FileAttributes.ReparsePoint) != 0) throw new IOException($"Link or reparse point rejected: {entry}");
-            var target = Path.Combine(destination, Path.GetFileName(entry));
+            var attributes = File.GetAttributes(path);
+            if ((attributes & FileAttributes.ReparsePoint) != 0) throw new IOException($"Link or reparse point rejected: {path}");
             if ((attributes & FileAttributes.Directory) != 0)
             {
-                Directory.CreateDirectory(target);
-                CopyDirectory(entry, target);
+                ProcessFolderDirectory(sourceRoot, path, destination, input, staging, inputIndex, seen);
+                continue;
             }
-            else
+            var relative = Path.GetRelativePath(sourceRoot, path);
+            seen.Add(relative);
+            var hash = HashFile(path);
+            StageOneFile(path, relative, destination, input, inputIndex, staging, hash, copy => File.Copy(path, copy, overwrite: false));
+        }
+    }
+
+    private void ProcessZip(string source, string destination, BatchInputManifest input, string staging, int inputIndex)
+    {
+        using var archive = ZipFile.OpenRead(source);
+        var destinations = new HashSet<string>(PathComparer);
+        var seen = new HashSet<string>(PathComparer);
+        foreach (var entry in archive.Entries)
+        {
+            var name = entry.FullName.Replace('\\', '/');
+            ValidateZipEntry(entry, name, destination, destinations);
+            var isDirectory = name.EndsWith('/') || string.IsNullOrEmpty(entry.Name);
+            if (isDirectory)
             {
-                _beforeFileWrite?.Invoke(entry, target);
-                File.Copy(entry, target, overwrite: false);
+                Directory.CreateDirectory(Path.Combine(destination, name.Replace('/', Path.DirectorySeparatorChar)));
+                continue;
+            }
+            var relative = name.Replace('/', Path.DirectorySeparatorChar);
+            seen.Add(relative);
+            string hash;
+            using (var entryStream = entry.Open()) hash = Convert.ToHexString(SHA256.HashData(entryStream));
+            StageOneFile(source, relative, destination, input, inputIndex, staging, hash, copy =>
+            {
+                using var entryStream = entry.Open();
+                using var output = new FileStream(copy, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                entryStream.CopyTo(output);
+            });
+        }
+        EnsureCompletedFilesUnchanged(input, seen);
+    }
+
+    private void StageOneFile(string sourcePath, string relative, string destination, BatchInputManifest input, int inputIndex, string staging, string expectedHash, Action<string> writeTemp)
+    {
+        var target = Path.GetFullPath(Path.Combine(destination, relative));
+        if (!IsWithin(destination, target)) throw new IOException($"Unsafe staging path rejected: {relative}");
+        RejectReparseComponents(Path.GetDirectoryName(target)!);
+        RejectReparseComponents(target);
+        var existing = input.Files.SingleOrDefault(file => PathComparer.Equals(file.RelativePath, relative));
+        if (existing is { State: "verified" })
+        {
+            if (!string.Equals(existing.Sha256, expectedHash, StringComparison.Ordinal)) throw new IOException($"Completed input changed: {relative}");
+            if (!File.Exists(target) || !string.Equals(HashFile(target), existing.Sha256, StringComparison.Ordinal)) throw new IOException($"Completed staged file changed or is missing: {relative}");
+            return;
+        }
+        if (File.Exists(target))
+        {
+            if (existing is null || !string.Equals(existing.Sha256, expectedHash, StringComparison.Ordinal) || !string.Equals(HashFile(target), expectedHash, StringComparison.Ordinal))
+                throw new IOException($"Unowned or mismatching staged target collision: {target}");
+            existing.State = "verified";
+            SaveManifest(staging, input.Owner!);
+            return;
+        }
+        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+        existing ??= new StagedFileManifest { RelativePath = relative };
+        existing.Sha256 = expectedHash;
+        existing.State = "in_progress";
+        existing.TemporaryPath ??= Path.GetRelativePath(staging, Path.Combine(Path.GetDirectoryName(target)!, $".ma-{inputIndex + 1:D4}-{Guid.NewGuid():N}.tmp"));
+        if (!input.Files.Contains(existing)) input.Files.Add(existing);
+        var manifest = input.Owner ?? throw new InvalidDataException("Input manifest owner is missing.");
+        SaveManifest(staging, manifest);
+        var temporary = Path.Combine(staging, existing.TemporaryPath);
+        try
+        {
+            if (File.Exists(temporary))
+            {
+                RejectReparseComponents(temporary);
+                if (!string.Equals(HashFile(temporary), expectedHash, StringComparison.Ordinal)) File.Delete(temporary);
+            }
+            if (!File.Exists(temporary))
+            {
+                _beforeFileWrite?.Invoke(sourcePath, target);
+                writeTemp(temporary);
+            }
+            if (!string.Equals(HashFile(temporary), expectedHash, StringComparison.Ordinal)) throw new IOException($"Staged bytes failed verification: {relative}");
+            File.Move(temporary, target, overwrite: false);
+            _afterTargetPublish?.Invoke(target);
+            existing.State = "verified";
+            existing.TemporaryPath = null;
+            SaveManifest(staging, manifest);
+        }
+        catch
+        {
+            // Manifest-owned temporary data is retained and can be safely reconciled on resume.
+            throw;
+        }
+    }
+
+    private static void EnsureCompletedFilesUnchanged(BatchInputManifest input, HashSet<string> seen)
+    {
+        foreach (var file in input.Files)
+            if (!seen.Contains(file.RelativePath)) throw new IOException($"Previously recorded input file is missing: {file.RelativePath}");
+    }
+
+    private static void ValidatePreviouslyVerifiedFiles(string staging, string[] paths, BatchManifest manifest)
+    {
+        for (var inputIndex = 0; inputIndex < manifest.Inputs.Count; inputIndex++)
+        {
+            var input = manifest.Inputs[inputIndex];
+            var source = paths[inputIndex];
+            foreach (var file in input.Files.Where(file => file.State == "verified"))
+            {
+                var stagedRoot = Path.Combine(staging, input.StagedRoot);
+                var stagedPath = Path.GetFullPath(Path.Combine(stagedRoot, file.RelativePath));
+                if (!IsWithin(stagedRoot, stagedPath) || PathComparer.Equals(stagedRoot, stagedPath)) throw new InvalidDataException("Manifest verified file resolves outside its staged input.");
+                RejectReparseComponents(stagedPath);
+                if (!File.Exists(stagedPath) || !string.Equals(HashFile(stagedPath), file.Sha256, StringComparison.Ordinal))
+                    throw new IOException($"Completed staged file changed or is missing: {file.RelativePath}");
+
+                var sourceHash = HashInputFile(source, file.RelativePath);
+                if (!string.Equals(sourceHash, file.Sha256, StringComparison.Ordinal))
+                    throw new IOException($"Completed input changed: {file.RelativePath}");
             }
         }
     }
 
-    private void ExtractZip(string source, string destination)
+    private static string HashInputFile(string input, string relative)
     {
-        using var archive = ZipFile.OpenRead(source);
-        var destinations = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-        foreach (var entry in archive.Entries)
+        RejectReparseComponents(input);
+        if (Directory.Exists(input))
         {
-            var name = entry.FullName.Replace('\\', '/');
-            if (name.StartsWith('/') || Path.IsPathRooted(name) || name.Split('/').Any(part => part == ".." || part.Contains(':')))
-                throw new IOException($"Unsafe ZIP path rejected: {entry.FullName}");
-            var unixType = (entry.ExternalAttributes >> 16) & 0xF000;
-            if (unixType == 0xA000 || (entry.ExternalAttributes & (int)FileAttributes.ReparsePoint) != 0)
-                throw new IOException($"ZIP link rejected: {entry.FullName}");
-            var target = Path.GetFullPath(Path.Combine(destination, name.Replace('/', Path.DirectorySeparatorChar)));
-            if (!IsWithin(destination, target)) throw new IOException($"Unsafe ZIP path rejected: {entry.FullName}");
-            if (!destinations.Add(target)) throw new IOException($"Duplicate ZIP destination rejected: {entry.FullName}");
-            var ancestor = Path.GetDirectoryName(target);
-            while (ancestor is not null && IsWithin(destination, ancestor) && ancestor != destination)
-            {
-                if (File.Exists(ancestor)) throw new IOException($"ZIP file/directory collision rejected: {entry.FullName}");
-                ancestor = Path.GetDirectoryName(ancestor);
-            }
-            var isDirectory = name.EndsWith('/') || string.IsNullOrEmpty(entry.Name);
-            if (isDirectory)
-            {
-                if (File.Exists(target)) throw new IOException($"ZIP file/directory collision rejected: {entry.FullName}");
-                Directory.CreateDirectory(target);
-                continue;
-            }
-            if (Directory.Exists(target)) throw new IOException($"ZIP file/directory collision rejected: {entry.FullName}");
-            var directory = Path.GetDirectoryName(target)!;
-            Directory.CreateDirectory(directory);
-            RejectReparseComponents(directory);
-            _beforeFileWrite?.Invoke(source, target);
-            using var input = entry.Open();
-            using var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            input.CopyTo(output);
+            var sourcePath = Path.GetFullPath(Path.Combine(input, relative));
+            if (!IsWithin(input, sourcePath) || !File.Exists(sourcePath)) throw new IOException($"Completed input file is missing: {relative}");
+            RejectReparseComponents(sourcePath);
+            return HashFile(sourcePath);
+        }
+
+        if (!File.Exists(input) || !string.Equals(Path.GetExtension(input), ".zip", StringComparison.OrdinalIgnoreCase))
+            throw new IOException($"Completed input is missing or is no longer a ZIP: {input}");
+        using var archive = ZipFile.OpenRead(input);
+        var expectedName = relative.Replace(Path.DirectorySeparatorChar, '/').Replace('\\', '/');
+        var matches = archive.Entries.Where(entry => string.Equals(entry.FullName.Replace('\\', '/'), expectedName, StringComparison.Ordinal)).ToArray();
+        if (matches.Length != 1) throw new IOException($"Completed ZIP input entry is missing or ambiguous: {relative}");
+        using var stream = matches[0].Open();
+        return Convert.ToHexString(SHA256.HashData(stream));
+    }
+
+    private static void ValidateZipEntry(ZipArchiveEntry entry, string name, string destination, HashSet<string> destinations)
+    {
+        if (name.StartsWith('/') || Path.IsPathRooted(name) || name.Split('/').Any(part => part == ".." || part.Contains(':')))
+            throw new IOException($"Unsafe ZIP path rejected: {entry.FullName}");
+        var unixType = (entry.ExternalAttributes >> 16) & 0xF000;
+        if (unixType == 0xA000 || (entry.ExternalAttributes & (int)FileAttributes.ReparsePoint) != 0)
+            throw new IOException($"ZIP link rejected: {entry.FullName}");
+        var target = Path.GetFullPath(Path.Combine(destination, name.Replace('/', Path.DirectorySeparatorChar)));
+        if (!IsWithin(destination, target)) throw new IOException($"Unsafe ZIP path rejected: {entry.FullName}");
+        if (!destinations.Add(target)) throw new IOException($"Duplicate ZIP destination rejected: {entry.FullName}");
+        var ancestor = Path.GetDirectoryName(target);
+        while (ancestor is not null && IsWithin(destination, ancestor) && ancestor != destination)
+        {
+            if (File.Exists(ancestor)) throw new IOException($"ZIP file/directory collision rejected: {entry.FullName}");
+            ancestor = Path.GetDirectoryName(ancestor);
+        }
+        var isDirectory = name.EndsWith('/') || string.IsNullOrEmpty(entry.Name);
+        if (isDirectory && File.Exists(target) || !isDirectory && Directory.Exists(target)) throw new IOException($"ZIP file/directory collision rejected: {entry.FullName}");
+    }
+
+    private static void ValidateInputDestination(string input, string destination, string staging, string archive)
+    {
+        if (!File.Exists(input) && !Directory.Exists(input)) throw new DirectoryNotFoundException($"Path does not exist: {input}");
+        RejectReparseComponents(input);
+        RejectReparseComponents(destination);
+        foreach (var root in new[] { input, archive })
+            if (Overlaps(root, staging)) throw new IOException($"Input and destination paths overlap: {root} and {staging}");
+    }
+
+    private static void ValidateConfiguration(string[] paths, string parent, string archive, string name)
+    {
+        if (paths.Length == 0) throw new ArgumentException("At least one input is required.", nameof(paths));
+        if (string.IsNullOrWhiteSpace(name) || Path.IsPathRooted(name) || name is "." or ".." || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            throw new ArgumentException("A simple staging directory name is required.", nameof(name));
+        RejectReparseComponents(parent);
+        RejectReparseComponents(archive);
+        var staging = Path.Combine(parent, name);
+        foreach (var root in paths.Append(archive).Append(staging)) RejectReparseComponents(root);
+        var allRoots = paths.Append(archive).Append(staging).ToArray();
+        for (var i = 0; i < allRoots.Length; i++)
+            for (var j = i + 1; j < allRoots.Length; j++)
+                if (Overlaps(allRoots[i], allRoots[j])) throw new IOException($"Input and destination paths overlap: {allRoots[i]} and {allRoots[j]}");
+    }
+
+    private static void ValidateResume(BatchManifest manifest, string[] paths, string archive)
+    {
+        if (manifest.Version != ManifestVersion) throw new InvalidDataException("Unsupported staging manifest version.");
+        if (!PathComparer.Equals(manifest.ArchiveRoot, archive)) throw new IOException("Archive root does not match the staging manifest.");
+        if (manifest.Inputs.Count != paths.Length) throw new IOException("Input count does not match the staging manifest.");
+        for (var i = 0; i < paths.Length; i++)
+        {
+            if (!PathComparer.Equals(manifest.Inputs[i].InputPath, paths[i])) throw new IOException("Input order or identity does not match the staging manifest.");
+            manifest.Inputs[i].Owner = manifest;
         }
     }
+
+    private static BatchManifest NewManifest(string[] paths, string archive)
+    {
+        var manifest = new BatchManifest
+        {
+            Version = ManifestVersion,
+            ArchiveRoot = archive,
+            Inputs = paths.Select((path, index) => new BatchInputManifest { InputPath = path, StagedRoot = $"input-{index + 1:D4}" }).ToList()
+        };
+        foreach (var input in manifest.Inputs) input.Owner = manifest;
+        return manifest;
+    }
+
+    private static BatchManifest ReadManifest(string staging)
+    {
+        var path = Path.Combine(staging, ManifestFileName);
+        try
+        {
+            var manifest = JsonSerializer.Deserialize<BatchManifest>(File.ReadAllText(path)) ?? throw new InvalidDataException("Staging manifest is empty.");
+            if (manifest.Inputs is null || manifest.Inputs.Any(input => input is null || input.Files is null || string.IsNullOrWhiteSpace(input.InputPath))) throw new InvalidDataException("Staging manifest is malformed.");
+            foreach (var input in manifest.Inputs) input.Owner = manifest;
+            ValidateManifestContents(manifest, staging);
+            return manifest;
+        }
+        catch (JsonException ex) { throw new InvalidDataException($"Staging manifest is malformed: {ex.Message}", ex); }
+    }
+
+    private static void ValidateManifestContents(BatchManifest manifest, string staging)
+    {
+        if (manifest.ArchiveRoot is null || !Path.IsPathRooted(manifest.ArchiveRoot)) throw new InvalidDataException("Staging manifest has an invalid archive root.");
+        for (var index = 0; index < manifest.Inputs.Count; index++)
+        {
+            var input = manifest.Inputs[index];
+            var expectedRoot = $"input-{index + 1:D4}";
+            if (!PathComparer.Equals(input.StagedRoot, expectedRoot) || !Path.IsPathRooted(input.InputPath)) throw new InvalidDataException("Staging manifest has an invalid input identity.");
+            var inputRoot = Path.GetFullPath(Path.Combine(staging, expectedRoot));
+            var known = new HashSet<string>(PathComparer);
+            foreach (var file in input.Files)
+            {
+                if (file is null || string.IsNullOrWhiteSpace(file.RelativePath) || Path.IsPathRooted(file.RelativePath) || !known.Add(file.RelativePath))
+                    throw new InvalidDataException("Staging manifest contains an invalid or duplicate file identity.");
+                if (file.State is not ("pending" or "in_progress" or "verified") || string.IsNullOrEmpty(file.Sha256) || file.Sha256.Length != 64 || !file.Sha256.All(Uri.IsHexDigit))
+                    throw new InvalidDataException("Staging manifest contains an invalid file state or hash.");
+                var target = Path.GetFullPath(Path.Combine(inputRoot, file.RelativePath));
+                if (!IsWithin(inputRoot, target) || PathComparer.Equals(inputRoot, target)) throw new InvalidDataException("Staging manifest contains an unsafe target path.");
+                if (file.TemporaryPath is not null)
+                {
+                    if (Path.IsPathRooted(file.TemporaryPath)) throw new InvalidDataException("Staging manifest contains an unsafe temporary path.");
+                    var temporary = Path.GetFullPath(Path.Combine(staging, file.TemporaryPath));
+                    if (!IsWithin(staging, temporary) || !PathComparer.Equals(Path.GetDirectoryName(target), Path.GetDirectoryName(temporary)) || !Path.GetFileName(temporary).StartsWith(".ma-", StringComparison.Ordinal) || !Path.GetFileName(temporary).EndsWith(".tmp", StringComparison.Ordinal))
+                        throw new InvalidDataException("Staging manifest contains an invalid owned temporary path.");
+                }
+                if (file.State == "in_progress" && file.TemporaryPath is null) throw new InvalidDataException("In-progress staging record has no owned temporary path.");
+                if (file.State == "verified" && file.TemporaryPath is not null) throw new InvalidDataException("Verified staging record has an unexpected temporary path.");
+            }
+        }
+    }
+
+    private static void SaveManifest(string staging, BatchManifest manifest)
+    {
+        var path = Path.Combine(staging, ManifestFileName);
+        var temporary = path + ".tmp";
+        File.WriteAllText(temporary, JsonSerializer.Serialize(manifest, JsonOptions));
+        File.Move(temporary, path, overwrite: true);
+    }
+
+    private static string[] NormalizeInputs(IEnumerable<string> inputs) => inputs.Select(path => Path.GetFullPath(path ?? throw new ArgumentException("Input path cannot be null."))).ToArray();
+    private static string HashFile(string path) { using var stream = File.OpenRead(path); return Convert.ToHexString(SHA256.HashData(stream)); }
+    private static bool IsExpectedFailure(Exception ex) => ex is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException or NotSupportedException or JsonException;
+    private static BatchStagingResult FailureResult(string staging, string[] supplied, string error) => new(staging, supplied.Select(input => new BatchInputResult(input ?? "", "", false, error)).DefaultIfEmpty(new("", "", false, error)).ToArray());
+    private static string SafeFullPath(string parent, string name) { try { return Path.GetFullPath(Path.Combine(parent, name)); } catch { return ""; } }
+    private static string SafeFullPath(string path) { try { return Path.GetFullPath(path); } catch { return ""; } }
 
     private static void RejectReparseComponents(string path)
     {
@@ -150,13 +426,11 @@ public sealed class BatchStager
         var current = new DirectoryInfo(full);
         while (current is not null)
         {
-            if (current.Exists && (current.Attributes & FileAttributes.ReparsePoint) != 0)
-                throw new IOException($"Link or reparse point in path: {current.FullName}");
+            if (current.Exists && (current.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException($"Link or reparse point in path: {current.FullName}");
             current = current.Parent;
         }
         var file = new FileInfo(full);
-        if (file.Exists && (file.Attributes & FileAttributes.ReparsePoint) != 0)
-            throw new IOException($"Link or reparse point in path: {file.FullName}");
+        if (file.Exists && (file.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException($"Link or reparse point in path: {file.FullName}");
     }
 
     private static bool Overlaps(string left, string right) => IsWithin(left, right) || IsWithin(right, left);
@@ -164,5 +438,30 @@ public sealed class BatchStager
     {
         var relative = Path.GetRelativePath(root, candidate);
         return relative == "." || (!Path.IsPathRooted(relative) && relative != ".." && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal));
+    }
+
+    private static StringComparer PathComparer => OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+    private sealed class BatchManifest
+    {
+        public int Version { get; set; }
+        public string ArchiveRoot { get; set; } = "";
+        public List<BatchInputManifest> Inputs { get; set; } = [];
+    }
+    private sealed class BatchInputManifest
+    {
+        [System.Text.Json.Serialization.JsonIgnore] public BatchManifest? Owner { get; set; }
+        public string InputPath { get; set; } = "";
+        public string StagedRoot { get; set; } = "";
+        public bool Completed { get; set; }
+        public string? Error { get; set; }
+        public List<StagedFileManifest> Files { get; set; } = [];
+    }
+    private sealed class StagedFileManifest
+    {
+        public string RelativePath { get; set; } = "";
+        public string Sha256 { get; set; } = "";
+        public string State { get; set; } = "pending";
+        public string? TemporaryPath { get; set; }
     }
 }

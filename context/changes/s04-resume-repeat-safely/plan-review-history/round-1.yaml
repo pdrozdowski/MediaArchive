@@ -1,0 +1,124 @@
+﻿schema_version: 1
+change_id: s04-resume-repeat-safely
+review_round: 1
+plan_path: context/changes/s04-resume-repeat-safely/plan.yaml
+plan_digest: 61f86c3e1b12b426d172be896c317f208b5974ec9beb8c3325982fd2433451c3
+verdict: changes_required
+sources:
+  roadmap: context/foundation/roadmap.yaml
+  prd: context/foundation/prd.yaml
+  research: context/changes/s04-resume-repeat-safely/research.yaml
+requirement_coverage:
+  - ref: FR-008
+    assessment: partial
+    scoped_obligation: Preserve completed staging and archive work and resume after correction or application interruption.
+    tasks: [T-01, T-02, T-04]
+    verification: [V-01]
+    evidence: prd.yaml FR-008 and US-01; plan.yaml design.data_flow and T-01.
+    gap: Initial manifest publication and correction of failed inputs lack a workable recovery path.
+  - ref: FR-013
+    assessment: partial
+    scoped_obligation: Preserve results and catalog on repeat and resolve uncertain archive or staging operations without assuming success; destructive cleanup is outside this slice.
+    tasks: [T-01, T-02, T-03, T-04]
+    verification: [V-02]
+    evidence: prd.yaml FR-013; plan.yaml design and T-01 through T-04.
+    gap: Staged-target ownership after interruption is not specified and conflicts with the unowned-file rule.
+  - ref: US-01
+    assessment: partial
+    scoped_obligation: Recover extraction or archive failure after correction while retaining hierarchy, media, and distinct metadata; cleanup and reporting are later scope.
+    tasks: [T-01, T-02, T-03, T-04]
+    verification: [V-01, V-02]
+    evidence: prd.yaml US-01 extraction and resume criteria; roadmap.yaml S-04.
+    gap: Changed failed input cannot be accepted after correction under the unconditional rejection policy.
+  - ref: US-02
+    assessment: partial
+    scoped_obligation: After restart retain completed archive and catalog results without duplication or corruption and resolve uncertain archive operations; cleanup retry is outside this slice.
+    tasks: [T-02, T-03, T-04]
+    verification: [V-02]
+    evidence: prd.yaml US-02; plan.yaml T-02 and T-03.
+    gap: Unowned staging target reconciliation can assume ownership or completion.
+  - ref: NFR-003
+    assessment: partial
+    scoped_obligation: Resume and repeat safely without duplicate media or corruption; no destructive operations are planned here.
+    tasks: [T-01, T-02, T-03, T-04]
+    verification: [V-01, V-02]
+    evidence: prd.yaml NFR-003; plan.yaml failure_semantics.
+    gap: Ownership and initial-state recovery cases are not fully defined.
+acceptance_checks:
+  - task_id: T-01
+    criterion_index: 0
+    assessment: partial
+    given: A multi-input batch with a failed or interrupted initial manifest or failed input.
+    when: Correct the problem and resume using the staging root.
+    then: Previously completed work remains and remaining inputs complete or a safe documented recovery path exists.
+    gap: Missing manifest is always rejected and changed failed inputs are always rejected, with no recovery route.
+  - task_id: T-01
+    criterion_index: 1
+    assessment: partial
+    given: An interrupted stage with a preexisting unowned file at a prospective completed target.
+    when: Resume and compare target bytes.
+    then: The unowned file is not accepted, overwritten or deleted.
+    gap: No persisted target ownership protocol distinguishes interrupted publication from an arbitrary existing target.
+  - task_id: T-01
+    criterion_index: 2
+    assessment: partial
+    given: Folder and ZIP staging with injected interruption or input read failure.
+    when: Correct and restart.
+    then: Completed files are retained and remaining files finish; malformed state and changed completed inputs are rejected safely.
+    gap: The proposed tests omit failed input correction and interruption before initial manifest commit.
+  - task_id: T-02
+    criterion_index: 0
+    assessment: pass
+    given: An archive intent and complete, partial or unrelated target.
+    when: Resume archive integration.
+    then: A matching owned target is independently hashed and reused; a partial or unowned target is reported and preserved.
+  - task_id: T-02
+    criterion_index: 1
+    assessment: pass
+    given: A verified source and prior catalog with a failure around save or a changed candidate.
+    when: Publish and resume.
+    then: Prior records survive, an unverified candidate is rejected and verified associations are recoverable.
+  - task_id: T-02
+    criterion_index: 2
+    assessment: pass
+    given: Injected interruption at copy, verification or catalog publication.
+    when: Correct and resume.
+    then: Actual archive hashes match sources and previous catalog and sources remain intact.
+  - task_id: T-03
+    criterion_index: 0
+    assessment: pass
+    given: Repeated unchanged source, distinct duplicate source and changed source metadata or content.
+    when: Integrate after restart.
+    then: The repeat adds no record, distinct sources retain records, and conflicting identity fails visibly.
+  - task_id: T-03
+    criterion_index: 1
+    assessment: pass
+    given: Existing version 1 catalog and duplicate sources with distinct sidecars, changed inputs or damaged candidates.
+    when: Repeat integration after restart.
+    then: Source-specific associations persist, conflicts and invalid candidates fail safely, and no duplicate media is created.
+  - task_id: T-04
+    criterion_index: 0
+    assessment: pass
+    given: Multi-input batch with staging and archive failures.
+    when: Restart the CLI, correct failures and repeat the batch.
+    then: Completed work is preserved and archive files and source associations are not duplicated.
+  - task_id: T-04
+    criterion_index: 1
+    assessment: pass
+    given: Implemented resume workflow.
+    when: Update the specified contracts and run the test script.
+    then: Contracts describe invocation, identity, ownership and correction, and solution tests pass.
+findings:
+  - id: R-01
+    severity: major
+    target: design.data_flow[0..1]; design.failure_semantics[1]; tasks.T-01.done_when[0,2]
+    issue: The plan requires the complete inventory and hashes before staging, then rejects every changed input and any missing manifest. If the process terminates between staging-root creation and manifest publication, resume fails; if a ZIP entry or input must be corrected after a read failure, its changed bytes are rejected. There is no defined recovery preserving work already completed for other inputs.
+    required_fix: Specify recoverable initialization and a safe correction procedure for failed or incomplete inputs that validates completed work and does not silently accept changes to completed results; add interruption and correction assertions including before first manifest commit and an input that must change.
+    evidence: plan.yaml design.data_flow[0..1] and failure_semantics[1]; roadmap.yaml S-04 done_when; prd.yaml FR-008 and US-01.
+  - id: R-02
+    severity: major
+    target: design.data_flow[2]; tasks.T-01.done_when[1]
+    issue: Resume marks an existing staged target complete solely after matching current input bytes, but the same plan forbids treating arbitrary existing files as owned. It specifies no persisted target intent before publication or equivalent ownership proof, so a matching unowned file cannot be distinguished from a target published immediately before interruption.
+    required_fix: Define and test an explicit staging ownership and publication reconciliation protocol, including termination before and after publication and matching unowned collisions, preserving uncertain files.
+    evidence: plan.yaml design.data_flow[2] and failure_semantics[1]; context/contracts/data-model.md Batch staging; prd.yaml FR-013.
+summary: Two major defects leave initialization and corrected-input recovery incomplete and make staged target ownership ambiguous. Later cleanup operations are outside S-04.

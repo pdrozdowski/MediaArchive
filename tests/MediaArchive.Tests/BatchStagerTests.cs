@@ -217,6 +217,223 @@ public sealed class BatchStagerTests
         Assert.False(File.Exists(Path.Combine(result.Inputs[0].StagedRoot, "photo.jpg")));
     }
 
+    [Fact]
+    public void RecoversEmptyPreManifestRootAndPublishesManifestBeforeStagedFiles()
+    {
+        using var temp = new TemporaryDirectory();
+        var source = Directory.CreateDirectory(Path.Combine(temp.Path, "source")).FullName;
+        File.WriteAllText(Path.Combine(source, "photo.jpg"), "bytes");
+        var parent = Path.Combine(temp.Path, "stage-parent");
+        var failed = new BatchStager(null, _ => throw new IOException("stop before manifest"), null)
+            .Stage([source], parent, Path.Combine(temp.Path, "archive"), "run");
+
+        Assert.False(failed.IsComplete);
+        var staging = Path.Combine(parent, "run");
+        Assert.True(Directory.Exists(staging));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(staging));
+
+        var resumed = new BatchStager().Stage([source], parent, Path.Combine(temp.Path, "archive"), "run");
+
+        Assert.True(resumed.IsComplete);
+        Assert.True(File.Exists(Path.Combine(staging, BatchStager.ManifestFileName)));
+        Assert.Equal("bytes", File.ReadAllText(Path.Combine(staging, "input-0001", "photo.jpg")));
+    }
+
+    [Fact]
+    public void ResumeRecoversTargetPublishedBeforeCompletionWasRecorded()
+    {
+        using var temp = new TemporaryDirectory();
+        var source = Directory.CreateDirectory(Path.Combine(temp.Path, "source")).FullName;
+        File.WriteAllText(Path.Combine(source, "photo.jpg"), "bytes");
+        var parent = Path.Combine(temp.Path, "stage-parent");
+        var archive = Path.Combine(temp.Path, "archive");
+        var failed = new BatchStager(null, null, _ => throw new IOException("stop after target publish"))
+            .Stage([source], parent, archive, "run");
+        Assert.False(failed.IsComplete);
+
+        var resumed = new BatchStager().Resume([source], Path.Combine(parent, "run"), archive);
+
+        Assert.True(resumed.IsComplete);
+        Assert.Equal("bytes", File.ReadAllText(Path.Combine(parent, "run", "input-0001", "photo.jpg")));
+    }
+
+    [Fact]
+    public void ResumeRetriesManifestOwnedIntentWhenInterruptedBeforeTargetPublication()
+    {
+        using var temp = new TemporaryDirectory();
+        var first = Directory.CreateDirectory(Path.Combine(temp.Path, "first")).FullName;
+        var second = Directory.CreateDirectory(Path.Combine(temp.Path, "second")).FullName;
+        File.WriteAllText(Path.Combine(first, "done.jpg"), "completed");
+        File.WriteAllText(Path.Combine(second, "pending.jpg"), "pending");
+        var parent = Path.Combine(temp.Path, "stage-parent");
+        var archive = Path.Combine(temp.Path, "archive");
+        var fail = true;
+        var interrupted = new BatchStager((_, target) =>
+        {
+            if (fail && target.EndsWith("pending.jpg", StringComparison.Ordinal)) throw new IOException("stop before publication");
+        }).Stage([first, second], parent, archive, "run");
+        Assert.False(interrupted.IsComplete);
+        Assert.True(interrupted.Inputs[0].Succeeded);
+        Assert.False(interrupted.Inputs[1].Succeeded);
+        fail = false;
+
+        var resumed = new BatchStager().Resume([first, second], Path.Combine(parent, "run"), archive);
+
+        Assert.True(resumed.IsComplete);
+        Assert.Equal("completed", File.ReadAllText(Path.Combine(parent, "run", "input-0001", "done.jpg")));
+        Assert.Equal("pending", File.ReadAllText(Path.Combine(parent, "run", "input-0002", "pending.jpg")));
+    }
+
+    [Fact]
+    public void ResumeRejectsMatchingUnownedTargetAndPreservesIt()
+    {
+        using var temp = new TemporaryDirectory();
+        var source = Directory.CreateDirectory(Path.Combine(temp.Path, "source")).FullName;
+        File.WriteAllText(Path.Combine(source, "photo.jpg"), "bytes");
+        var parent = Path.Combine(temp.Path, "stage-parent");
+        var archive = Path.Combine(temp.Path, "archive");
+        var result = new BatchStager().Stage([source], parent, archive, "run");
+        Assert.True(result.IsComplete);
+        var staging = Path.Combine(parent, "run");
+        var target = Path.Combine(staging, "input-0001", "photo.jpg");
+        var manifest = Path.Combine(staging, BatchStager.ManifestFileName);
+        var document = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(manifest))!;
+        document["Inputs"]![0]!["Files"] = new System.Text.Json.Nodes.JsonArray();
+        File.WriteAllText(manifest, document.ToJsonString());
+
+        var resumed = new BatchStager().Resume([source], staging, archive);
+
+        Assert.False(resumed.IsComplete);
+        Assert.Contains("collision", resumed.Inputs[0].Error, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("bytes", File.ReadAllText(target));
+    }
+
+    [Fact]
+    public void ResumeAllowsCorrectedIncompleteZipInputAndRetainsCompletedInputs()
+    {
+        using var temp = new TemporaryDirectory();
+        var first = Directory.CreateDirectory(Path.Combine(temp.Path, "first")).FullName;
+        File.WriteAllText(Path.Combine(first, "done.jpg"), "completed");
+        var zip = Path.Combine(temp.Path, "bad.zip");
+        File.WriteAllText(zip, "not zip");
+        var parent = Path.Combine(temp.Path, "stage-parent");
+        var archive = Path.Combine(temp.Path, "archive");
+        var firstRun = new BatchStager().Stage([first, zip], parent, archive, "run");
+        Assert.False(firstRun.IsComplete);
+        Assert.True(firstRun.Inputs[0].Succeeded);
+        File.Delete(zip);
+        using (var created = ZipFile.Open(zip, ZipArchiveMode.Create))
+        {
+            using var writer = new StreamWriter(created.CreateEntry("corrected.jpg").Open());
+            writer.Write("corrected");
+        }
+
+        var resumed = new BatchStager().Resume([first, zip], Path.Combine(parent, "run"), archive);
+
+        Assert.True(resumed.IsComplete);
+        Assert.Equal("completed", File.ReadAllText(Path.Combine(parent, "run", "input-0001", "done.jpg")));
+        Assert.Equal("corrected", File.ReadAllText(Path.Combine(parent, "run", "input-0002", "corrected.jpg")));
+    }
+
+    [Fact]
+    public void ResumeRejectsChangedCompletedSourceAndMalformedManifest()
+    {
+        using var temp = new TemporaryDirectory();
+        var source = Directory.CreateDirectory(Path.Combine(temp.Path, "source")).FullName;
+        var file = Path.Combine(source, "photo.jpg");
+        File.WriteAllText(file, "original");
+        var parent = Path.Combine(temp.Path, "stage-parent");
+        var archive = Path.Combine(temp.Path, "archive");
+        var staged = new BatchStager().Stage([source], parent, archive, "run");
+        Assert.True(staged.IsComplete);
+        File.WriteAllText(file, "changed");
+
+        var changed = new BatchStager().Resume([source], Path.Combine(parent, "run"), archive);
+        Assert.False(changed.IsComplete);
+        Assert.Contains("changed", changed.Inputs[0].Error, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("original", File.ReadAllText(Path.Combine(parent, "run", "input-0001", "photo.jpg")));
+
+        File.WriteAllText(Path.Combine(parent, "run", BatchStager.ManifestFileName), "{");
+        var malformed = new BatchStager().Resume([source], Path.Combine(parent, "run"), archive);
+        Assert.False(malformed.IsComplete);
+        Assert.Contains("manifest is malformed", malformed.Inputs[0].Error, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void ResumePreflightsAllCompletedFilesBeforePublishingNewFolderFiles()
+    {
+        using var temp = new TemporaryDirectory();
+        var source = Directory.CreateDirectory(Path.Combine(temp.Path, "source")).FullName;
+        var completedSource = Path.Combine(source, "z-completed.jpg");
+        File.WriteAllText(completedSource, "original");
+        var parent = Path.Combine(temp.Path, "stage-parent");
+        var archive = Path.Combine(temp.Path, "archive");
+        var first = new BatchStager().Stage([source], parent, archive, "run");
+        Assert.True(first.IsComplete);
+
+        File.WriteAllText(Path.Combine(source, "a-new.jpg"), "new file");
+        File.WriteAllText(completedSource, "changed completed file");
+        var resumed = new BatchStager().Resume([source], Path.Combine(parent, "run"), archive);
+
+        Assert.False(resumed.IsComplete);
+        Assert.Contains("completed input changed", resumed.Inputs[0].Error, StringComparison.OrdinalIgnoreCase);
+        Assert.False(File.Exists(Path.Combine(parent, "run", "input-0001", "a-new.jpg")));
+        Assert.Equal("original", File.ReadAllText(Path.Combine(parent, "run", "input-0001", "z-completed.jpg")));
+    }
+
+    [Fact]
+    public void ResumeRejectsVerifiedStagedFileReparsePointBeforeHashing()
+    {
+        using var temp = new TemporaryDirectory();
+        var source = Directory.CreateDirectory(Path.Combine(temp.Path, "source")).FullName;
+        File.WriteAllText(Path.Combine(source, "photo.jpg"), "bytes");
+        var parent = Path.Combine(temp.Path, "stage-parent");
+        var archive = Path.Combine(temp.Path, "archive");
+        var first = new BatchStager().Stage([source], parent, archive, "run");
+        Assert.True(first.IsComplete);
+
+        var staging = Path.Combine(parent, "run");
+        var target = Path.Combine(staging, "input-0001", "photo.jpg");
+        var separateFile = Path.Combine(temp.Path, "keep.bin");
+        File.WriteAllText(separateFile, "do not follow");
+        File.Delete(target);
+        try { File.CreateSymbolicLink(target, separateFile); }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or PlatformNotSupportedException)
+        {
+            throw Xunit.Sdk.SkipException.ForSkip($"File symlinks are unavailable: {ex.Message}");
+        }
+
+        var resumed = new BatchStager().Resume([source], staging, archive);
+
+        Assert.False(resumed.IsComplete);
+        Assert.Contains("reparse point", resumed.Inputs[0].Error, StringComparison.OrdinalIgnoreCase);
+        Assert.True(File.Exists(target));
+        Assert.Equal("do not follow", File.ReadAllText(separateFile));
+    }
+
+    [Fact]
+    public void ResumeRejectsChangedArchiveConfigurationAndNonemptyRootWithoutManifest()
+    {
+        using var temp = new TemporaryDirectory();
+        var source = Directory.CreateDirectory(Path.Combine(temp.Path, "source")).FullName;
+        File.WriteAllText(Path.Combine(source, "photo.jpg"), "bytes");
+        var parent = Path.Combine(temp.Path, "stage-parent");
+        var archive = Path.Combine(temp.Path, "archive");
+        var staged = new BatchStager().Stage([source], parent, archive, "run");
+        Assert.True(staged.IsComplete);
+        var mismatch = new BatchStager().Resume([source], Path.Combine(parent, "run"), Path.Combine(temp.Path, "different-archive"));
+        Assert.False(mismatch.IsComplete);
+        Assert.Contains("Archive root", mismatch.Inputs[0].Error);
+
+        var unmanifested = Path.Combine(parent, "unmanifested");
+        Directory.CreateDirectory(unmanifested);
+        File.WriteAllText(Path.Combine(unmanifested, "keep.txt"), "keep");
+        var rejected = new BatchStager().Stage([source], parent, archive, "unmanifested");
+        Assert.False(rejected.IsComplete);
+        Assert.Contains("no valid manifest", rejected.Inputs[0].Error);
+        Assert.Equal("keep", File.ReadAllText(Path.Combine(unmanifested, "keep.txt")));
+    }
+
     private sealed class TemporaryDirectory : IDisposable
     {
         public string Path { get; } = System.IO.Path.Combine(System.IO.Path.GetTempPath(), Guid.NewGuid().ToString("N"));

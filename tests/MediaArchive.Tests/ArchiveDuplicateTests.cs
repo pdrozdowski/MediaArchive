@@ -166,5 +166,5 @@ public sealed class ArchiveDuplicateTests
 
     private static InspectedMediaItem Item(string input, string path, string year, string target) =>
         new(input, path, "photo", null, [], year, target, DateTimeOffset.UtcNow, false);
-    private static string TempRoot() { var path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N")); Directory.CreateDirectory(path); return path; }
+    private static string TempRoot() { var path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N")); Directory.CreateDirectory(path); Directory.CreateDirectory(Path.Combine(path, "stage")); return path; }
 }
