@@ -5,11 +5,11 @@ public sealed record CatalogIntegrationResult(ArchiveCatalog Catalog, IReadOnlyL
 public sealed class ArchiveCatalogIntegrator
 {
     private readonly MediaProbe _probe;
-    private readonly Action<string, IReadOnlyList<ArchiveCatalogEntry>> _save;
+    private readonly Action<string, IReadOnlyList<ArchiveCatalogEntry>>? _saveOverride;
     public ArchiveCatalogIntegrator(MediaProbe? probe = null, Action<string, IReadOnlyList<ArchiveCatalogEntry>>? save = null)
     {
         _probe = probe ?? new MediaProbe();
-        _save = save ?? ArchiveCatalogStore.Save;
+        _saveOverride = save;
     }
 
     public CatalogIntegrationResult Integrate(BatchStagingResult staging, BatchInspectionResult inspection, ArchiveCopyResult copies, string archiveRoot)
@@ -25,6 +25,7 @@ public sealed class ArchiveCatalogIntegrator
                 failures.Add(new("catalog-read-failed", $"Verified copy remains uncataloged: {copy.ArchivePath}", copy.InputPath, copy.RelativePath));
             return new(new(1, []), failures, warnings);
         }
+        var known = BuildIdentityIndex(existing.Items);
         var inputRoots = staging.Inputs.ToDictionary(i => ArchiveCatalogStore.NormalizeInputPath(i.InputPath), i => Path.GetFullPath(i.StagedRoot), OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         foreach (var copy in copies.VerifiedCopies)
         {
@@ -40,23 +41,28 @@ public sealed class ArchiveCatalogIntegrator
                 var record = new ArchiveCatalogEntry(sourceIdentity.InputPath, sourceIdentity.RelativePath, Path.GetFileName(sourceIdentity.RelativePath), inspected.MediaKind, inspected.Year, Path.GetFullPath(copy.ArchivePath), inspected.Sidecar?.Clone(), inspected.PreparedAtUtc, DateTimeOffset.UtcNow, new FileInfo(source).Length, copy.Sha256, attributes, unknowns);
                 try
                 {
-                    var beforeSave = ArchiveCatalogStore.Read(archiveRoot);
-                    var existingRecord = ArchiveCatalogStore.FindSource(beforeSave, record.InputPath, record.RelativePath);
-                    if (existingRecord is not null)
+                    var identity = ArchiveCatalogStore.SourceIdentity(record.InputPath, record.RelativePath);
+                    if (known.TryGetValue(identity, out var matches))
                     {
-                        if (!ArchiveCatalogStore.SameSourceRecord(existingRecord, record))
+                        if (matches.Any(existingRecord => !ArchiveCatalogStore.SameSourceRecord(existingRecord, record)))
                             throw new InvalidDataException($"Catalog source association conflicts with an existing record: '{record.InputPath}:{record.RelativePath}'.");
                     }
                     else
                     {
-                        _save(archiveRoot, [record]);
+                        if (_saveOverride is null)
+                        {
+                            ArchiveCatalogStore.AppendPending(archiveRoot, record);
+                        }
+                        else
+                        {
+                            _saveOverride(archiveRoot, [record]);
+                            var persisted = ArchiveCatalogStore.Read(archiveRoot);
+                            var savedRecord = ArchiveCatalogStore.FindSource(persisted, record.InputPath, record.RelativePath);
+                            if (savedRecord is null || !ArchiveCatalogStore.SameSourceRecord(savedRecord, record))
+                                throw new IOException($"Catalog publication could not be verified for '{record.InputPath}:{record.RelativePath}'.");
+                        }
+                        known[identity] = [record];
                     }
-
-                    // Treat publication as complete only after observing the persisted catalog again.
-                    var persisted = ArchiveCatalogStore.Read(archiveRoot);
-                    var savedRecord = ArchiveCatalogStore.FindSource(persisted, record.InputPath, record.RelativePath);
-                    if (savedRecord is null || !ArchiveCatalogStore.SameSourceRecord(savedRecord, record))
-                        throw new IOException($"Catalog publication could not be verified for '{record.InputPath}:{record.RelativePath}'.");
                 }
                 catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
                 {
@@ -68,9 +74,29 @@ public sealed class ArchiveCatalogIntegrator
                 failures.Add(new("catalog-item-failed", $"Verified copy remains uncataloged: {ex.Message}", copy.InputPath, copy.RelativePath));
             }
         }
+        if (_saveOverride is null)
+        {
+            try { ArchiveCatalogStore.CompactPending(archiveRoot); }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
+            {
+                warnings.Add(new("catalog-compaction-deferred", $"Catalog associations remain recoverable in the pending journal: {ex.Message}", null, null));
+            }
+        }
         ArchiveCatalog catalog;
         try { catalog = ArchiveCatalogStore.Read(archiveRoot); }
         catch { catalog = new(1, existing.Items); }
         return new(catalog, failures, warnings);
+    }
+
+    private static Dictionary<(string InputPath, string RelativePath), List<ArchiveCatalogEntry>> BuildIdentityIndex(IEnumerable<ArchiveCatalogEntry> entries)
+    {
+        var result = new Dictionary<(string InputPath, string RelativePath), List<ArchiveCatalogEntry>>(ArchiveCatalogStore.SourceIdentityEqualityComparer);
+        foreach (var entry in entries)
+        {
+            var identity = ArchiveCatalogStore.SourceIdentity(entry.InputPath, entry.RelativePath);
+            if (!result.TryGetValue(identity, out var matches)) result[identity] = matches = [];
+            matches.Add(entry);
+        }
+        return result;
     }
 }

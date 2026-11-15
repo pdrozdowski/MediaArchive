@@ -4,7 +4,7 @@ return InspectionCommand.Run(args);
 
 internal static class InspectionCommand
 {
-    private const string Usage = "Usage: MediaArchive.CLI <inspect|archive> --input <zip-or-folder> [--input <zip-or-folder> ...] --staging-parent <path> --staging-name <name> --archive-root <path>\n       MediaArchive.CLI browse --archive-root <path>";
+    private const string Usage = "Usage: MediaArchive.CLI <inspect|archive> --input <zip-or-folder> [--input <zip-or-folder> ...] --staging-parent <path> --staging-name <name> --archive-root <path>\n       MediaArchive.CLI archive --resume <existing-staging-root> --input <zip-or-folder> [--input <zip-or-folder> ...] --archive-root <path>\n       MediaArchive.CLI browse --archive-root <path>";
 
     public static int Run(string[] args)
     {
@@ -30,33 +30,58 @@ internal static class InspectionCommand
             }
         }
 
-        if (!TryParse(args, out var command, out var inputs, out var stagingParent, out var stagingName, out var archiveRoot, out var error))
+        if (!TryParse(args, out var request, out var error))
         {
             Console.Error.WriteLine(error);
             Console.Error.WriteLine(Usage);
             return 2;
         }
 
-        var staging = new BatchStager().Stage(inputs, stagingParent!, archiveRoot!, stagingName!);
-        var inspection = new BatchInspector().Inspect(staging, archiveRoot!);
-        if (command == "archive")
+        var stager = new BatchStager();
+        var staging = request.ResumeRoot is null
+            ? stager.Stage(request.Inputs, request.StagingParent!, request.ArchiveRoot, request.StagingName!)
+            : stager.Resume(request.Inputs, request.ResumeRoot, request.ArchiveRoot);
+        var inspection = new BatchInspector().Inspect(staging, request.ArchiveRoot);
+        if (request.Command == "archive")
         {
+            Console.WriteLine($"Staging root: {staging.StagingRoot}");
             if (!staging.IsComplete)
             {
-                PrintStagingFailures(staging);
+                PrintPendingAndStagingFailures(staging, inspection);
+                Console.WriteLine("Batch: incomplete");
                 return 1;
             }
-            var result = new ArchiveCopier().Copy(staging, inspection, archiveRoot!);
+
+            foreach (var item in inspection.Items)
+                Console.WriteLine($"Item: Pending | input={item.InputPath} | source={item.RelativePath}");
+            foreach (var item in inspection.Items)
+                Console.WriteLine($"Item: InProgress | input={item.InputPath} | source={item.RelativePath}");
+
+            var result = new ArchiveCopier().Copy(staging, inspection, request.ArchiveRoot);
             foreach (var copy in result.VerifiedCopies) Console.WriteLine($"Verified: {copy.ArchivePath} | sha256={copy.Sha256}");
             foreach (var diagnostic in result.Diagnostics)
                 Console.Error.WriteLine($"Diagnostic: {diagnostic.Code} | input={diagnostic.InputPath ?? "Unknown"} | path={diagnostic.RelativePath ?? "Unknown"} | {diagnostic.Message}");
-            var catalog = new ArchiveCatalogIntegrator().Integrate(staging, inspection, result, archiveRoot!);
+            var catalog = new ArchiveCatalogIntegrator().Integrate(staging, inspection, result, request.ArchiveRoot);
             foreach (var diagnostic in catalog.Diagnostics)
                 Console.Error.WriteLine($"Diagnostic: {diagnostic.Code} | input={diagnostic.InputPath ?? "Unknown"} | path={diagnostic.RelativePath ?? "Unknown"} | {diagnostic.Message}");
             foreach (var warning in catalog.Warnings)
                 Console.Error.WriteLine($"Warning: {warning.Code} | input={warning.InputPath ?? "Unknown"} | path={warning.RelativePath ?? "Unknown"} | {warning.Message}");
-            Console.WriteLine($"Catalog: {Path.Combine(archiveRoot!, ArchiveCatalogStore.FileName)} | items={catalog.Catalog.Items.Count}");
-            return result.Succeeded && catalog.Diagnostics.Count == 0 ? 0 : 1;
+            Console.WriteLine($"Catalog: {Path.Combine(request.ArchiveRoot, ArchiveCatalogStore.FileName)} | items={catalog.Catalog.Items.Count}");
+
+            var success = true;
+            foreach (var item in inspection.Items)
+            {
+                var archiveFailure = result.Diagnostics.FirstOrDefault(diagnostic => SameItem(diagnostic.InputPath, diagnostic.RelativePath, item.InputPath, item.RelativePath));
+                var catalogFailure = catalog.Diagnostics.FirstOrDefault(diagnostic => SameItem(diagnostic.InputPath, diagnostic.RelativePath, item.InputPath, item.RelativePath));
+                var copy = result.VerifiedCopies.FirstOrDefault(candidate => SameItem(candidate.InputPath, candidate.RelativePath, item.InputPath, item.RelativePath));
+                var status = archiveFailure is not null || catalogFailure is not null || copy is null ? "Failed" : "Verified";
+                if (status != "Verified") success = false;
+                var detail = archiveFailure?.Message ?? catalogFailure?.Message;
+                Console.WriteLine($"Item: {status} | input={item.InputPath} | source={item.RelativePath}{(detail is null ? "" : $" | {detail}")}");
+            }
+            var complete = success && result.Succeeded && catalog.Diagnostics.Count == 0;
+            Console.WriteLine($"Batch: {(complete ? "complete" : "incomplete")}");
+            return complete ? 0 : 1;
         }
         Console.WriteLine($"Batch: {(staging.IsComplete ? "complete" : "incomplete")}");
         Console.WriteLine($"Staging root: {staging.StagingRoot}");
@@ -79,25 +104,32 @@ internal static class InspectionCommand
         return staging.IsComplete ? 0 : 1;
     }
 
-    private static void PrintStagingFailures(BatchStagingResult staging)
+    private static void PrintPendingAndStagingFailures(BatchStagingResult staging, BatchInspectionResult inspection)
     {
-        Console.WriteLine("Batch: incomplete");
         foreach (var input in staging.Inputs)
             Console.WriteLine($"Input: {(input.Succeeded ? "staged" : "failed")} | {input.InputPath} | {input.StagedRoot}");
-        foreach (var diagnostic in new BatchInspector().Inspect(staging, staging.StagingRoot).Diagnostics)
+        foreach (var item in inspection.Items)
+            Console.WriteLine($"Item: Pending | input={item.InputPath} | source={item.RelativePath}");
+        foreach (var input in staging.Inputs.Where(input => !input.Succeeded))
+            Console.WriteLine($"Item: Failed | input={input.InputPath} | source=Unknown | {input.Error}");
+        foreach (var diagnostic in inspection.Diagnostics)
             Console.Error.WriteLine($"Diagnostic: {diagnostic.Code} | input={diagnostic.InputPath ?? "Unknown"} | path={diagnostic.RelativePath ?? "Unknown"} | {diagnostic.Message}");
     }
 
-    private static bool TryParse(string[] args, out string command, out List<string> inputs, out string? stagingParent, out string? stagingName, out string? archiveRoot, out string error)
+    private static bool TryParse(string[] args, out ArchiveRequest request, out string error)
     {
-        command = "";
-        inputs = [];
-        stagingParent = null;
-        stagingName = null;
-        archiveRoot = null;
-        error = "Invalid arguments.";
-        if (args.Length == 0 || args[0] is not ("inspect" or "archive")) return false;
-        command = args[0];
+        request = new("", [], null, null, null, "");
+        if (args.Length == 0 || args[0] is not ("inspect" or "archive"))
+        {
+            error = "Expected 'inspect' or 'archive'.";
+            return false;
+        }
+        var command = args[0];
+        var inputs = new List<string>();
+        string? stagingParent = null;
+        string? stagingName = null;
+        string? resumeRoot = null;
+        string? archiveRoot = null;
 
         for (var index = 1; index < args.Length; index++)
         {
@@ -114,20 +146,55 @@ internal static class InspectionCommand
                 case "--input": inputs.Add(value); break;
                 case "--staging-parent": if (stagingParent is not null) return Duplicate(option, out error); stagingParent = value; break;
                 case "--staging-name": if (stagingName is not null) return Duplicate(option, out error); stagingName = value; break;
+                case "--resume": if (resumeRoot is not null) return Duplicate(option, out error); resumeRoot = value; break;
                 case "--archive-root": if (archiveRoot is not null) return Duplicate(option, out error); archiveRoot = value; break;
                 default: error = $"Unknown option '{option}'."; return false;
             }
         }
 
-        if (inputs.Count == 0 || string.IsNullOrWhiteSpace(stagingParent) || string.IsNullOrWhiteSpace(stagingName) || string.IsNullOrWhiteSpace(archiveRoot))
+        if (inputs.Count == 0 || string.IsNullOrWhiteSpace(archiveRoot))
         {
-            error = "At least one --input and all three roots/names are required.";
+            error = "At least one --input and --archive-root are required.";
             return false;
         }
 
+        if (resumeRoot is not null)
+        {
+            if (command != "archive" || stagingParent is not null || stagingName is not null)
+            {
+                error = "--resume is supported only by archive and cannot be combined with --staging-parent or --staging-name.";
+                return false;
+            }
+            request = new(command, inputs, null, null, resumeRoot, archiveRoot);
+            error = "";
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(stagingParent) || string.IsNullOrWhiteSpace(stagingName))
+        {
+            error = "--staging-parent and --staging-name are required for a new batch.";
+            return false;
+        }
+        request = new(command, inputs, stagingParent, stagingName, null, archiveRoot);
         error = "";
         return true;
     }
+
+    private static bool SameItem(string? leftInput, string? leftRelative, string rightInput, string rightRelative)
+    {
+        if (leftInput is null || leftRelative is null) return false;
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        try
+        {
+            var inputMatches = comparer.Equals(Path.GetFullPath(leftInput), Path.GetFullPath(rightInput));
+            var leftPath = leftRelative.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
+            var rightPath = rightRelative.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
+            return inputMatches && comparer.Equals(leftPath, rightPath);
+        }
+        catch (ArgumentException) { return false; }
+    }
+
+    private sealed record ArchiveRequest(string Command, List<string> Inputs, string? StagingParent, string? StagingName, string? ResumeRoot, string ArchiveRoot);
 
     private static bool Duplicate(string option, out string error)
     {

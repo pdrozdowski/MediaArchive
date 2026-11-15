@@ -8,22 +8,36 @@ public sealed record ArchiveCatalog(int SchemaVersion, IReadOnlyList<ArchiveCata
 public static class ArchiveCatalogStore
 {
     public const string FileName = "media-archive.catalog.json";
+    private const string PendingJournalFileName = ".mediaarchive-catalog-pending.jsonl";
     private static readonly JsonSerializerOptions Options = new() { WriteIndented = true };
+    private static readonly JsonSerializerOptions JournalOptions = new();
 
     public static ArchiveCatalog Read(string archiveRoot)
     {
-        var path = Path.Combine(Path.GetFullPath(archiveRoot), FileName);
-        string json;
+        var root = Path.GetFullPath(archiveRoot);
+        var path = Path.Combine(root, FileName);
+        string? json;
         try { json = File.ReadAllText(path); }
-        catch (FileNotFoundException) { return new(1, []); }
-        catch (DirectoryNotFoundException) { return new(1, []); }
-        var catalog = JsonSerializer.Deserialize<ArchiveCatalog>(json);
-        if (catalog is null || catalog.SchemaVersion != 1 || catalog.Items is null ||
-            catalog.Items.Any(item => item is null || item.InputPath is null || item.RelativePath is null ||
-                item.FileName is null || item.MediaType is null || item.Year is null || item.ArchivePath is null ||
-                item.Sha256 is null || item.Attributes is null || item.Unknowns is null || item.Unknowns.Any(value => value is null)))
-            throw new InvalidDataException("Catalog is malformed or has an unsupported schema version.");
-        return catalog;
+        catch (FileNotFoundException) { json = null; }
+        catch (DirectoryNotFoundException) { json = null; }
+        var catalog = json is null ? new ArchiveCatalog(1, []) : DeserializeAndValidate(json, "Catalog");
+        var pending = ReadPending(root);
+        if (pending.Count == 0) return catalog;
+        var items = catalog.Items.ToList();
+        var index = BuildIdentityIndex(items);
+        foreach (var entry in pending)
+        {
+            var identity = SourceIdentity(entry.InputPath, entry.RelativePath);
+            if (index.TryGetValue(identity, out var matches))
+            {
+                if (matches.Any(existing => !SameSourceRecord(existing, entry)))
+                    throw new InvalidDataException($"Pending catalog record conflicts with an existing source association: '{identity.InputPath}:{identity.RelativePath}'.");
+                continue;
+            }
+            items.Add(entry);
+            index[identity] = [entry];
+        }
+        return new(1, items);
     }
 
     public static void Save(string archiveRoot, IReadOnlyList<ArchiveCatalogEntry> additions)
@@ -32,31 +46,175 @@ public static class ArchiveCatalogStore
         Directory.CreateDirectory(root);
         var existing = Read(root);
         var items = existing.Items.ToList();
+        var index = BuildIdentityIndex(items);
         foreach (var addition in additions)
         {
             var identity = SourceIdentity(addition.InputPath, addition.RelativePath);
-            var matches = items.Where(item => SourceIdentityComparer.Instance.Equals(SourceIdentity(item.InputPath, item.RelativePath), identity)).ToArray();
-            if (matches.Length > 0)
+            if (index.TryGetValue(identity, out var matches))
             {
                 if (matches.Any(item => !SameSourceRecord(item, addition)))
                     throw new InvalidDataException($"Catalog source association conflicts with an existing record: '{identity.InputPath}:{identity.RelativePath}'.");
                 continue;
             }
             items.Add(addition);
+            index[identity] = [addition];
         }
-        var updated = new ArchiveCatalog(1, items);
+        WriteSnapshot(root, new(1, items));
+        ClearPending(root);
+    }
+
+    /// <summary>Persists one verified association without rewriting the accumulated JSON snapshot.</summary>
+    internal static void AppendPending(string archiveRoot, ArchiveCatalogEntry addition, Action? beforePublish = null)
+    {
+        var root = Path.GetFullPath(archiveRoot);
+        Directory.CreateDirectory(root);
+        var identity = SourceIdentity(addition.InputPath, addition.RelativePath);
+        var normalized = addition with { InputPath = identity.InputPath, RelativePath = identity.RelativePath };
+        var journal = Path.Combine(root, PendingJournalFileName);
+        RejectReparseComponents(journal);
+        using var stream = new FileStream(journal, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
+        var completeLength = FindCompleteJournalLength(stream);
+        if (completeLength != stream.Length) stream.SetLength(completeLength);
+        stream.Position = completeLength;
+        var offset = completeLength;
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(normalized, JournalOptions);
+        stream.Write(bytes);
+        beforePublish?.Invoke();
+        stream.WriteByte((byte)'\n');
+        stream.Flush();
+
+        stream.Position = offset;
+        var persistedBytes = new byte[bytes.Length];
+        stream.ReadExactly(persistedBytes);
+        var persisted = DeserializeEntryAndValidate(persistedBytes, "Pending catalog record");
+        if (!SameSourceRecord(persisted, normalized))
+            throw new IOException($"Pending catalog publication could not be verified for '{identity.InputPath}:{identity.RelativePath}'.");
+    }
+
+    /// <summary>Compacts durable per-item journal records into the version 1 JSON snapshot.</summary>
+    internal static void CompactPending(string archiveRoot, Action? afterSnapshotPublish = null)
+    {
+        var root = Path.GetFullPath(archiveRoot);
+        var journal = Path.Combine(root, PendingJournalFileName);
+        if (!File.Exists(journal)) return;
+        RejectReparseComponents(journal);
+        var catalog = Read(root);
+        WriteSnapshot(root, catalog);
+        afterSnapshotPublish?.Invoke();
+        ClearPending(root);
+    }
+
+    private static ArchiveCatalog DeserializeAndValidate(string json, string label)
+    {
+        var catalog = JsonSerializer.Deserialize<ArchiveCatalog>(json);
+        if (catalog is null || catalog.SchemaVersion != 1 || catalog.Items is null ||
+            catalog.Items.Any(item => item is null || item.InputPath is null || item.RelativePath is null ||
+                item.FileName is null || item.MediaType is null || item.Year is null || item.ArchivePath is null ||
+                item.Sha256 is null || item.Attributes is null || item.Unknowns is null || item.Unknowns.Any(value => value is null)))
+            throw new InvalidDataException($"{label} is malformed or has an unsupported schema version.");
+        return catalog;
+    }
+
+    private static Dictionary<(string InputPath, string RelativePath), List<ArchiveCatalogEntry>> BuildIdentityIndex(IEnumerable<ArchiveCatalogEntry> entries)
+    {
+        var result = new Dictionary<(string InputPath, string RelativePath), List<ArchiveCatalogEntry>>(SourceIdentityComparer.Instance);
+        foreach (var entry in entries)
+        {
+            var identity = SourceIdentity(entry.InputPath, entry.RelativePath);
+            if (!result.TryGetValue(identity, out var matches)) result[identity] = matches = [];
+            matches.Add(entry);
+        }
+        return result;
+    }
+
+    private static List<ArchiveCatalogEntry> ReadPending(string root)
+    {
+        var journal = Path.Combine(root, PendingJournalFileName);
+        if (!File.Exists(journal)) return [];
+        RejectReparseComponents(journal);
+        var result = new List<ArchiveCatalogEntry>();
+        using var stream = new FileStream(journal, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        var completeLength = FindCompleteJournalLength(stream);
+        stream.Position = 0;
+        using var line = new MemoryStream();
+        while (stream.Position < completeLength)
+        {
+            var value = stream.ReadByte();
+            if (value == -1) break;
+            if (value == '\n')
+            {
+                result.Add(DeserializeEntryAndValidate(line.ToArray(), "Pending catalog record"));
+                line.SetLength(0);
+            }
+            else if (value != '\r') line.WriteByte((byte)value);
+        }
+        return result;
+    }
+
+    private static long FindCompleteJournalLength(FileStream stream)
+    {
+        if (stream.Length == 0) return 0;
+        stream.Position = stream.Length - 1;
+        if (stream.ReadByte() == '\n') return stream.Length;
+        for (var position = stream.Length - 2; position >= 0; position--)
+        {
+            stream.Position = position;
+            if (stream.ReadByte() == '\n') return position + 1;
+        }
+        return 0;
+    }
+
+    private static ArchiveCatalogEntry DeserializeEntryAndValidate(byte[] json, string label)
+    {
+        var entry = JsonSerializer.Deserialize<ArchiveCatalogEntry>(json);
+        if (entry is null || entry.InputPath is null || entry.RelativePath is null || entry.FileName is null ||
+            entry.MediaType is null || entry.Year is null || entry.ArchivePath is null || entry.Sha256 is null ||
+            entry.Attributes is null || entry.Unknowns is null || entry.Unknowns.Any(value => value is null))
+            throw new InvalidDataException($"{label} is malformed.");
+        _ = SourceIdentity(entry.InputPath, entry.RelativePath);
+        return entry;
+    }
+
+    private static void WriteSnapshot(string root, ArchiveCatalog catalog)
+    {
         var target = Path.Combine(root, FileName);
         var temporary = Path.Combine(root, $".{FileName}.{Guid.NewGuid():N}.tmp");
         try
         {
             using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                JsonSerializer.Serialize(stream, updated, Options);
+            {
+                JsonSerializer.Serialize(stream, catalog, Options);
+                stream.Flush(flushToDisk: true);
+            }
             File.Move(temporary, target, overwrite: true);
         }
         finally
         {
             if (File.Exists(temporary)) File.Delete(temporary);
         }
+    }
+
+    private static void ClearPending(string root)
+    {
+        var journal = Path.Combine(root, PendingJournalFileName);
+        if (!File.Exists(journal)) return;
+        RejectReparseComponents(journal);
+        File.Delete(journal);
+    }
+
+    private static void RejectReparseComponents(string path)
+    {
+        var full = Path.GetFullPath(path);
+        var current = new DirectoryInfo(full);
+        while (current is not null)
+        {
+            if (current.Exists && (current.Attributes & FileAttributes.ReparsePoint) != 0)
+                throw new IOException($"Link or reparse point in path: {current.FullName}");
+            current = current.Parent;
+        }
+        var file = new FileInfo(full);
+        if (file.Exists && (file.Attributes & FileAttributes.ReparsePoint) != 0)
+            throw new IOException($"Link or reparse point in path: {file.FullName}");
     }
 
     internal static string NormalizeInputPath(string path)
@@ -98,6 +256,8 @@ public static class ArchiveCatalogStore
 
     internal static ArchiveCatalogEntry? FindSource(ArchiveCatalog catalog, string inputPath, string relativePath) =>
         catalog.Items.FirstOrDefault(item => SameSourceIdentity(item.InputPath, item.RelativePath, inputPath, relativePath));
+
+    internal static IEqualityComparer<(string InputPath, string RelativePath)> SourceIdentityEqualityComparer => SourceIdentityComparer.Instance;
 
     internal static bool SameSourceRecord(ArchiveCatalogEntry left, ArchiveCatalogEntry right) =>
         SameSourceIdentity(left, right) &&

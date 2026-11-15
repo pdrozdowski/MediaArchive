@@ -57,7 +57,7 @@ milestone:
         - Repeated and resumed processing preserves completed results and does not duplicate or corrupt archived media or catalog information.
       refs: [FR-008, FR-013, US-01, US-02, NFR-003]
       depends_on: [S-03]
-      status: planning
+      status: in_progress
   risks:
     - id: R-01
       description: The PRD does not specify a measurable threshold for a lightweight catalog.

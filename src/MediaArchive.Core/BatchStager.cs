@@ -15,10 +15,12 @@ public sealed record BatchStagingResult(string StagingRoot, IReadOnlyList<BatchI
 public sealed class BatchStager
 {
     public const string ManifestFileName = ".mediaarchive-batch.json";
+    private const string ManifestJournalFileName = ".mediaarchive-batch-pending.jsonl";
     private const int ManifestVersion = 1;
     private readonly Action<string, string>? _beforeFileWrite;
     private readonly Action<string>? _beforeInitialManifestPublish;
     private readonly Action<string>? _afterTargetPublish;
+    private readonly Action? _afterManifestSnapshotPublish;
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
     public BatchStager() { }
@@ -26,10 +28,14 @@ public sealed class BatchStager
     internal BatchStager(Action<string, string> beforeFileWrite) => _beforeFileWrite = beforeFileWrite;
 
     internal BatchStager(Action<string, string>? beforeFileWrite, Action<string>? beforeInitialManifestPublish, Action<string>? afterTargetPublish)
+        : this(beforeFileWrite, beforeInitialManifestPublish, afterTargetPublish, null) { }
+
+    internal BatchStager(Action<string, string>? beforeFileWrite, Action<string>? beforeInitialManifestPublish, Action<string>? afterTargetPublish, Action? afterManifestSnapshotPublish)
     {
         _beforeFileWrite = beforeFileWrite;
         _beforeInitialManifestPublish = beforeInitialManifestPublish;
         _afterTargetPublish = afterTargetPublish;
+        _afterManifestSnapshotPublish = afterManifestSnapshotPublish;
     }
 
     public BatchStagingResult Stage(IEnumerable<string> inputs, string stagingParent, string archiveRoot, string stagingDirectoryName)
@@ -119,17 +125,18 @@ public sealed class BatchStager
                 else throw new IOException("Input must be a ZIP file or extracted folder.");
                 record.Completed = true;
                 record.Error = null;
-                SaveManifest(staging, manifest);
+                AppendInputResult(staging, manifest, index, completed: true, error: null);
                 results.Add(new(input, destination, true, null));
             }
             catch (Exception ex) when (IsExpectedFailure(ex))
             {
                 record.Completed = false;
                 record.Error = ex.Message;
-                SaveManifest(staging, manifest);
+                AppendInputResult(staging, manifest, index, completed: false, error: ex.Message);
                 results.Add(new(input, destination, false, ex.Message));
             }
         }
+        CompactManifest(staging, manifest, _afterManifestSnapshotPublish);
         return new(staging, results);
     }
 
@@ -193,7 +200,7 @@ public sealed class BatchStager
         if (!IsWithin(destination, target)) throw new IOException($"Unsafe staging path rejected: {relative}");
         RejectReparseComponents(Path.GetDirectoryName(target)!);
         RejectReparseComponents(target);
-        var existing = input.Files.SingleOrDefault(file => PathComparer.Equals(file.RelativePath, relative));
+        input.FilesByRelativePath.TryGetValue(relative, out var existing);
         if (existing is { State: "verified" })
         {
             if (!string.Equals(existing.Sha256, expectedHash, StringComparison.Ordinal)) throw new IOException($"Completed input changed: {relative}");
@@ -205,7 +212,7 @@ public sealed class BatchStager
             if (existing is null || !string.Equals(existing.Sha256, expectedHash, StringComparison.Ordinal) || !string.Equals(HashFile(target), expectedHash, StringComparison.Ordinal))
                 throw new IOException($"Unowned or mismatching staged target collision: {target}");
             existing.State = "verified";
-            SaveManifest(staging, input.Owner!);
+            AppendFileState(staging, input.Owner!, inputIndex, existing);
             return;
         }
         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
@@ -213,9 +220,10 @@ public sealed class BatchStager
         existing.Sha256 = expectedHash;
         existing.State = "in_progress";
         existing.TemporaryPath ??= Path.GetRelativePath(staging, Path.Combine(Path.GetDirectoryName(target)!, $".ma-{inputIndex + 1:D4}-{Guid.NewGuid():N}.tmp"));
-        if (!input.Files.Contains(existing)) input.Files.Add(existing);
+        if (!input.FilesByRelativePath.ContainsKey(relative)) input.Files.Add(existing);
+        input.FilesByRelativePath[relative] = existing;
         var manifest = input.Owner ?? throw new InvalidDataException("Input manifest owner is missing.");
-        SaveManifest(staging, manifest);
+        AppendFileState(staging, manifest, inputIndex, existing);
         var temporary = Path.Combine(staging, existing.TemporaryPath);
         try
         {
@@ -234,7 +242,7 @@ public sealed class BatchStager
             _afterTargetPublish?.Invoke(target);
             existing.State = "verified";
             existing.TemporaryPath = null;
-            SaveManifest(staging, manifest);
+            AppendFileState(staging, manifest, inputIndex, existing);
         }
         catch
         {
@@ -356,7 +364,7 @@ public sealed class BatchStager
             ArchiveRoot = archive,
             Inputs = paths.Select((path, index) => new BatchInputManifest { InputPath = path, StagedRoot = $"input-{index + 1:D4}" }).ToList()
         };
-        foreach (var input in manifest.Inputs) input.Owner = manifest;
+        InitializeManifestIndexes(manifest);
         return manifest;
     }
 
@@ -367,7 +375,9 @@ public sealed class BatchStager
         {
             var manifest = JsonSerializer.Deserialize<BatchManifest>(File.ReadAllText(path)) ?? throw new InvalidDataException("Staging manifest is empty.");
             if (manifest.Inputs is null || manifest.Inputs.Any(input => input is null || input.Files is null || string.IsNullOrWhiteSpace(input.InputPath))) throw new InvalidDataException("Staging manifest is malformed.");
-            foreach (var input in manifest.Inputs) input.Owner = manifest;
+            InitializeManifestIndexes(manifest);
+            ValidateManifestContents(manifest, staging);
+            ReplayManifestJournal(staging, manifest);
             ValidateManifestContents(manifest, staging);
             return manifest;
         }
@@ -384,6 +394,7 @@ public sealed class BatchStager
             if (!PathComparer.Equals(input.StagedRoot, expectedRoot) || !Path.IsPathRooted(input.InputPath)) throw new InvalidDataException("Staging manifest has an invalid input identity.");
             var inputRoot = Path.GetFullPath(Path.Combine(staging, expectedRoot));
             var known = new HashSet<string>(PathComparer);
+            input.FilesByRelativePath.Clear();
             foreach (var file in input.Files)
             {
                 if (file is null || string.IsNullOrWhiteSpace(file.RelativePath) || Path.IsPathRooted(file.RelativePath) || !known.Add(file.RelativePath))
@@ -401,8 +412,146 @@ public sealed class BatchStager
                 }
                 if (file.State == "in_progress" && file.TemporaryPath is null) throw new InvalidDataException("In-progress staging record has no owned temporary path.");
                 if (file.State == "verified" && file.TemporaryPath is not null) throw new InvalidDataException("Verified staging record has an unexpected temporary path.");
+                input.FilesByRelativePath.Add(file.RelativePath, file);
             }
         }
+    }
+
+    private static void InitializeManifestIndexes(BatchManifest manifest)
+    {
+        foreach (var input in manifest.Inputs)
+        {
+            input.Owner = manifest;
+            input.FilesByRelativePath = new(PathComparer);
+            foreach (var file in input.Files) input.FilesByRelativePath.TryAdd(file.RelativePath, file);
+        }
+    }
+
+    private static void ReplayManifestJournal(string staging, BatchManifest manifest)
+    {
+        var journal = Path.Combine(staging, ManifestJournalFileName);
+        if (!File.Exists(journal)) return;
+        RejectReparseComponents(journal);
+        using var stream = new FileStream(journal, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        var completeLength = FindCompleteJournalLength(stream);
+        stream.Position = 0;
+        using var line = new MemoryStream();
+        var expectedSequence = manifest.JournalSequence + 1;
+        while (stream.Position < completeLength)
+        {
+            var value = stream.ReadByte();
+            if (value == -1) break;
+            if (value == '\n')
+            {
+                var entry = JsonSerializer.Deserialize<BatchManifestJournalEntry>(line.ToArray())
+                    ?? throw new InvalidDataException("Staging manifest journal contains an empty record.");
+                if (entry.Sequence > manifest.JournalSequence)
+                {
+                    if (entry.Sequence != expectedSequence++) throw new InvalidDataException("Staging manifest journal sequence is inconsistent.");
+                    ApplyManifestEvent(manifest, entry);
+                    manifest.JournalSequence = entry.Sequence;
+                }
+                line.SetLength(0);
+            }
+            else if (value != '\r') line.WriteByte((byte)value);
+        }
+        if (stream.Length != completeLength)
+        {
+            stream.SetLength(completeLength);
+            stream.Flush();
+        }
+    }
+
+    private static void ApplyManifestEvent(BatchManifest manifest, BatchManifestJournalEntry entry)
+    {
+        if (entry.InputIndex < 0 || entry.InputIndex >= manifest.Inputs.Count)
+            throw new InvalidDataException("Staging manifest journal references an unknown input.");
+        var input = manifest.Inputs[entry.InputIndex];
+        if (entry.File is not null)
+        {
+            if (entry.Completed.HasValue) throw new InvalidDataException("Staging manifest journal file event has invalid completion state.");
+            var file = entry.File;
+            if (string.IsNullOrWhiteSpace(file.RelativePath) || Path.IsPathRooted(file.RelativePath))
+                throw new InvalidDataException("Staging manifest journal contains an invalid file path.");
+            if (input.FilesByRelativePath.TryGetValue(file.RelativePath, out var existing))
+            {
+                if (existing.State == "verified" && (file.State != "verified" || !string.Equals(existing.Sha256, file.Sha256, StringComparison.Ordinal)))
+                    throw new InvalidDataException("Staging manifest journal attempts to change a completed file.");
+                existing.Sha256 = file.Sha256;
+                existing.State = file.State;
+                existing.TemporaryPath = file.TemporaryPath;
+            }
+            else
+            {
+                input.Files.Add(file);
+            }
+            input.FilesByRelativePath[file.RelativePath] = file;
+            return;
+        }
+        if (!entry.Completed.HasValue) throw new InvalidDataException("Staging manifest journal contains an empty event.");
+        input.Completed = entry.Completed.Value;
+        input.Error = entry.Error;
+    }
+
+    private static void AppendFileState(string staging, BatchManifest manifest, int inputIndex, StagedFileManifest file) =>
+        AppendManifestEvent(staging, manifest, new(0, inputIndex, CopyFile(file), null, null));
+
+    private static void AppendInputResult(string staging, BatchManifest manifest, int inputIndex, bool completed, string? error) =>
+        AppendManifestEvent(staging, manifest, new(0, inputIndex, null, completed, error));
+
+    private static void AppendManifestEvent(string staging, BatchManifest manifest, BatchManifestJournalEntry entry)
+    {
+        var journal = Path.Combine(staging, ManifestJournalFileName);
+        RejectReparseComponents(journal);
+        using var stream = new FileStream(journal, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        // ReadManifest truncates an incomplete tail once on startup. During this call each
+        // append is newline terminated, so locating the end must remain O(1) per item.
+        var offset = stream.Length;
+        stream.Position = offset;
+        entry = entry with { Sequence = manifest.JournalSequence + 1 };
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(entry);
+        stream.Write(bytes);
+        stream.WriteByte((byte)'\n');
+        stream.Flush();
+        manifest.JournalSequence = entry.Sequence;
+        stream.Position = offset;
+        var persistedBytes = new byte[bytes.Length];
+        stream.ReadExactly(persistedBytes);
+        var persisted = JsonSerializer.Deserialize<BatchManifestJournalEntry>(persistedBytes)
+            ?? throw new InvalidDataException("Staging manifest journal publication could not be verified.");
+        if (persisted.Sequence != entry.Sequence || persisted.InputIndex != entry.InputIndex || persisted.File?.RelativePath != entry.File?.RelativePath || persisted.Completed != entry.Completed)
+            throw new IOException("Staging manifest journal publication could not be verified.");
+    }
+
+    private static StagedFileManifest CopyFile(StagedFileManifest file) => new()
+    {
+        RelativePath = file.RelativePath,
+        Sha256 = file.Sha256,
+        State = file.State,
+        TemporaryPath = file.TemporaryPath
+    };
+
+    private static long FindCompleteJournalLength(FileStream stream)
+    {
+        if (stream.Length == 0) return 0;
+        stream.Position = stream.Length - 1;
+        if (stream.ReadByte() == '\n') return stream.Length;
+        for (var position = stream.Length - 2; position >= 0; position--)
+        {
+            stream.Position = position;
+            if (stream.ReadByte() == '\n') return position + 1;
+        }
+        return 0;
+    }
+
+    private static void CompactManifest(string staging, BatchManifest manifest, Action? afterSnapshotPublish)
+    {
+        var journal = Path.Combine(staging, ManifestJournalFileName);
+        if (!File.Exists(journal)) return;
+        SaveManifest(staging, manifest);
+        afterSnapshotPublish?.Invoke();
+        RejectReparseComponents(journal);
+        File.Delete(journal);
     }
 
     private static void SaveManifest(string staging, BatchManifest manifest)
@@ -447,6 +596,7 @@ public sealed class BatchStager
         public int Version { get; set; }
         public string ArchiveRoot { get; set; } = "";
         public List<BatchInputManifest> Inputs { get; set; } = [];
+        public long JournalSequence { get; set; }
     }
     private sealed class BatchInputManifest
     {
@@ -456,6 +606,7 @@ public sealed class BatchStager
         public bool Completed { get; set; }
         public string? Error { get; set; }
         public List<StagedFileManifest> Files { get; set; } = [];
+        [System.Text.Json.Serialization.JsonIgnore] public Dictionary<string, StagedFileManifest> FilesByRelativePath { get; set; } = new(PathComparer);
     }
     private sealed class StagedFileManifest
     {
@@ -464,4 +615,5 @@ public sealed class BatchStager
         public string State { get; set; } = "pending";
         public string? TemporaryPath { get; set; }
     }
+    private sealed record BatchManifestJournalEntry(long Sequence, int InputIndex, StagedFileManifest? File, bool? Completed, string? Error);
 }

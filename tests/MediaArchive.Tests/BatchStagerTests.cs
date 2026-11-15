@@ -258,6 +258,117 @@ public sealed class BatchStagerTests
     }
 
     [Fact]
+    public void ResumeReplaysIntentJournalWhenStoppedBeforeStagedTargetWrite()
+    {
+        using var temp = new TemporaryDirectory();
+        var source = Directory.CreateDirectory(Path.Combine(temp.Path, "source")).FullName;
+        File.WriteAllText(Path.Combine(source, "photo.jpg"), "bytes");
+        var parent = Path.Combine(temp.Path, "stage-parent");
+        var staging = Path.Combine(parent, "run");
+        var archive = Path.Combine(temp.Path, "archive");
+        var interruptedStager = new BatchStager((_, _) => throw new OperationCanceledException(), null, null);
+
+        Assert.Throws<OperationCanceledException>(() => interruptedStager.Stage([source], parent, archive, "run"));
+        var manifest = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(staging, BatchStager.ManifestFileName)));
+        Assert.Empty(manifest.RootElement.GetProperty("Inputs")[0].GetProperty("Files").EnumerateArray());
+        Assert.True(File.Exists(Path.Combine(staging, ".mediaarchive-batch-pending.jsonl")));
+        Assert.False(File.Exists(Path.Combine(staging, "input-0001", "photo.jpg")));
+
+        var resumed = new BatchStager().Resume([source], staging, archive);
+
+        Assert.True(resumed.IsComplete);
+        Assert.Equal("bytes", File.ReadAllText(Path.Combine(staging, "input-0001", "photo.jpg")));
+        Assert.False(File.Exists(Path.Combine(staging, ".mediaarchive-batch-pending.jsonl")));
+    }
+
+    [Fact]
+    public void ResumeTruncatesOnlyIncompleteTrailingStagingJournalBytes()
+    {
+        using var temp = new TemporaryDirectory();
+        var source = Directory.CreateDirectory(Path.Combine(temp.Path, "source")).FullName;
+        File.WriteAllText(Path.Combine(source, "photo.jpg"), "bytes");
+        var parent = Path.Combine(temp.Path, "stage-parent");
+        var staging = Path.Combine(parent, "run");
+        var archive = Path.Combine(temp.Path, "archive");
+        Assert.Throws<OperationCanceledException>(() => new BatchStager((_, _) => throw new OperationCanceledException(), null, null)
+            .Stage([source], parent, archive, "run"));
+        var journal = Path.Combine(staging, ".mediaarchive-batch-pending.jsonl");
+        using (var stream = new FileStream(journal, FileMode.Append, FileAccess.Write)) stream.Write("{incomplete"u8);
+
+        var resumed = new BatchStager().Resume([source], staging, archive);
+
+        Assert.True(resumed.IsComplete);
+        Assert.Equal("bytes", File.ReadAllText(Path.Combine(staging, "input-0001", "photo.jpg")));
+        Assert.False(File.Exists(journal));
+    }
+
+    [Fact]
+    public void ResumeReplaysIntentJournalWhenStoppedAfterTargetPublish()
+    {
+        using var temp = new TemporaryDirectory();
+        var source = Directory.CreateDirectory(Path.Combine(temp.Path, "source")).FullName;
+        File.WriteAllText(Path.Combine(source, "photo.jpg"), "bytes");
+        var parent = Path.Combine(temp.Path, "stage-parent");
+        var staging = Path.Combine(parent, "run");
+        var archive = Path.Combine(temp.Path, "archive");
+        var interruptedStager = new BatchStager(null, null, _ => throw new OperationCanceledException());
+
+        Assert.Throws<OperationCanceledException>(() => interruptedStager.Stage([source], parent, archive, "run"));
+        Assert.True(File.Exists(Path.Combine(staging, ".mediaarchive-batch-pending.jsonl")));
+        Assert.Equal("bytes", File.ReadAllText(Path.Combine(staging, "input-0001", "photo.jpg")));
+
+        var resumed = new BatchStager().Resume([source], staging, archive);
+
+        Assert.True(resumed.IsComplete);
+        Assert.False(File.Exists(Path.Combine(staging, ".mediaarchive-batch-pending.jsonl")));
+        Assert.Equal("bytes", File.ReadAllText(Path.Combine(staging, "input-0001", "photo.jpg")));
+    }
+
+    [Fact]
+    public void ResumeIgnoresOldJournalWhenStoppedAfterSnapshotPublishBeforeCleanup()
+    {
+        using var temp = new TemporaryDirectory();
+        var source = Directory.CreateDirectory(Path.Combine(temp.Path, "source")).FullName;
+        File.WriteAllText(Path.Combine(source, "photo.jpg"), "bytes");
+        var parent = Path.Combine(temp.Path, "stage-parent");
+        var staging = Path.Combine(parent, "run");
+        var archive = Path.Combine(temp.Path, "archive");
+        var interruptedStager = new BatchStager(null, null, null, () => throw new OperationCanceledException());
+
+        Assert.Throws<OperationCanceledException>(() => interruptedStager.Stage([source], parent, archive, "run"));
+        Assert.True(File.Exists(Path.Combine(staging, BatchStager.ManifestFileName)));
+        Assert.True(File.Exists(Path.Combine(staging, ".mediaarchive-batch-pending.jsonl")));
+        using (var snapshot = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(staging, BatchStager.ManifestFileName))))
+            Assert.Equal(3, snapshot.RootElement.GetProperty("JournalSequence").GetInt64());
+
+        var resumed = new BatchStager().Resume([source], staging, archive);
+
+        Assert.True(resumed.IsComplete);
+        Assert.False(File.Exists(Path.Combine(staging, ".mediaarchive-batch-pending.jsonl")));
+        Assert.Equal("bytes", File.ReadAllText(Path.Combine(staging, "input-0001", "photo.jpg")));
+    }
+
+    [Fact]
+    public void StagingTenThousandFilesCompactsOnceAndReportsElapsedMeasurement()
+    {
+        using var temp = new TemporaryDirectory();
+        var source = Directory.CreateDirectory(Path.Combine(temp.Path, "source")).FullName;
+        const int count = 10_000;
+        for (var i = 0; i < count; i++) File.WriteAllBytes(Path.Combine(source, $"{i:D5}.jpg"), [1]);
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+
+        var result = new BatchStager().Stage([source], Path.Combine(temp.Path, "stage-parent"), Path.Combine(temp.Path, "archive"), "run");
+
+        timer.Stop();
+        Assert.True(result.IsComplete, string.Join(" | ", result.Inputs.Select(input => input.Error)));
+        Assert.Equal(count, Directory.EnumerateFiles(Path.Combine(result.StagingRoot, "input-0001"), "*", SearchOption.AllDirectories).Count());
+        using var manifest = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(result.StagingRoot, BatchStager.ManifestFileName)));
+        Assert.Equal(count, manifest.RootElement.GetProperty("Inputs")[0].GetProperty("Files").GetArrayLength());
+        Assert.False(File.Exists(Path.Combine(result.StagingRoot, ".mediaarchive-batch-pending.jsonl")));
+        Console.WriteLine($"Staged {count:N0} one-byte files in {timer.Elapsed.TotalSeconds:F2}s; compacted one {new FileInfo(Path.Combine(result.StagingRoot, BatchStager.ManifestFileName)).Length:N0}-byte snapshot.");
+    }
+
+    [Fact]
     public void ResumeRetriesManifestOwnedIntentWhenInterruptedBeforeTargetPublication()
     {
         using var temp = new TemporaryDirectory();

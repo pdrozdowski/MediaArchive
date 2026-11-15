@@ -1,6 +1,6 @@
 schema_version: 1
 change_id: s04-resume-repeat-safely
-status: implementing
+status: done
 source:
   roadmap: context/foundation/roadmap.yaml
   milestone_id: M-01
@@ -233,7 +233,12 @@ tasks:
     manifest-bound input order; assert per-item Pending/InProgress/Verified/Failed
     output, batch status, and exit codes 0/1/2. Run scripts/test.ps1.
   execution:
-    status: in_progress
+    status: done
+    checks:
+    - name: .\scripts\test.ps1 + git diff --check
+      result: passed
+      evidence: 'Parent rerun: build 0 warnings/errors; process-level CLI tests and
+        full suite passed, 78 passed, 0 failed; execution validator passed.'
 verification:
 - id: V-01
   criterion: Extraction and archive interruptions can be resumed after correction

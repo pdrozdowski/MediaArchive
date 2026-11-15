@@ -28,6 +28,80 @@ public sealed class ArchiveResumeRecoveryTests
     }
 
     [Fact]
+    public void ResumeReplaysRecoveryJournalWhenStoppedBeforeTargetCreation()
+    {
+        using var batch = TestBatch.Create("photo.jpg", [1, 2, 3, 4]);
+        var interrupted = new ArchiveCopier((path, mode, access, share) =>
+        {
+            if (path == batch.Target && mode == FileMode.CreateNew) throw new OperationCanceledException();
+            return new FileStream(path, mode, access, share);
+        });
+        Assert.Throws<OperationCanceledException>(() => interrupted.Copy(batch.Staging, batch.Inspection, batch.ArchiveRoot));
+        Assert.True(File.Exists(Path.Combine(batch.StagingRoot, ".mediaarchive-archive-pending.jsonl")));
+        Assert.False(File.Exists(batch.Target));
+
+        var resumed = new ArchiveCopier().Copy(batch.Staging, batch.Inspection, batch.ArchiveRoot);
+
+        Assert.True(resumed.Succeeded, string.Join(" | ", resumed.Diagnostics.Select(d => d.Message)));
+        Assert.Equal(batch.Bytes, File.ReadAllBytes(batch.Target));
+        Assert.False(File.Exists(Path.Combine(batch.StagingRoot, ".mediaarchive-archive-pending.jsonl")));
+    }
+
+    [Fact]
+    public void ResumeTruncatesOnlyIncompleteTrailingArchiveJournalBytes()
+    {
+        using var batch = TestBatch.Create("photo.jpg", [1, 2, 3, 4]);
+        var interrupted = new ArchiveCopier((path, mode, access, share) =>
+        {
+            if (path == batch.Target && mode == FileMode.CreateNew) throw new OperationCanceledException();
+            return new FileStream(path, mode, access, share);
+        });
+        Assert.Throws<OperationCanceledException>(() => interrupted.Copy(batch.Staging, batch.Inspection, batch.ArchiveRoot));
+        var journal = Path.Combine(batch.StagingRoot, ".mediaarchive-archive-pending.jsonl");
+        using (var stream = new FileStream(journal, FileMode.Append, FileAccess.Write)) stream.Write("{incomplete"u8);
+
+        var resumed = new ArchiveCopier().Copy(batch.Staging, batch.Inspection, batch.ArchiveRoot);
+
+        Assert.True(resumed.Succeeded, string.Join(" | ", resumed.Diagnostics.Select(d => d.Message)));
+        Assert.Equal(batch.Bytes, File.ReadAllBytes(batch.Target));
+        Assert.False(File.Exists(journal));
+    }
+
+    [Fact]
+    public void ResumeRehashesTargetWhenStoppedAfterVerificationBeforeJournalState()
+    {
+        using var batch = TestBatch.Create("photo.jpg", [5, 6, 7]);
+        var interrupted = new ArchiveCopier((path, mode, access, share) => new FileStream(path, mode, access, share),
+            _ => throw new OperationCanceledException());
+        Assert.Throws<OperationCanceledException>(() => interrupted.Copy(batch.Staging, batch.Inspection, batch.ArchiveRoot));
+        Assert.True(File.Exists(batch.Target));
+        Assert.True(File.Exists(Path.Combine(batch.StagingRoot, ".mediaarchive-archive-pending.jsonl")));
+
+        var resumed = new ArchiveCopier().Copy(batch.Staging, batch.Inspection, batch.ArchiveRoot);
+
+        Assert.True(resumed.Succeeded, string.Join(" | ", resumed.Diagnostics.Select(d => d.Message)));
+        Assert.Equal(Hash(batch.Bytes), Assert.Single(resumed.VerifiedCopies).Sha256);
+        Assert.False(File.Exists(Path.Combine(batch.StagingRoot, ".mediaarchive-archive-pending.jsonl")));
+    }
+
+    [Fact]
+    public void ResumeIsIdempotentWhenStoppedAfterRecoverySnapshotPublish()
+    {
+        using var batch = TestBatch.Create("photo.jpg", [8, 9]);
+        var interrupted = new ArchiveCopier((path, mode, access, share) => new FileStream(path, mode, access, share), null,
+            () => throw new OperationCanceledException());
+        Assert.Throws<OperationCanceledException>(() => interrupted.Copy(batch.Staging, batch.Inspection, batch.ArchiveRoot));
+        Assert.True(File.Exists(Path.Combine(batch.StagingRoot, ".mediaarchive-archive.json")));
+        Assert.True(File.Exists(Path.Combine(batch.StagingRoot, ".mediaarchive-archive-pending.jsonl")));
+
+        var resumed = new ArchiveCopier().Copy(batch.Staging, batch.Inspection, batch.ArchiveRoot);
+
+        Assert.True(resumed.Succeeded, string.Join(" | ", resumed.Diagnostics.Select(d => d.Message)));
+        Assert.Equal(batch.Bytes, File.ReadAllBytes(batch.Target));
+        Assert.False(File.Exists(Path.Combine(batch.StagingRoot, ".mediaarchive-archive-pending.jsonl")));
+    }
+
+    [Fact]
     public void PartialOwnedTargetIsPreservedUntilManualCorrectionThenResumed()
     {
         using var batch = TestBatch.Create("photo.jpg", [1, 2, 3, 4]);

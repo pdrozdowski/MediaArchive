@@ -47,3 +47,7 @@ Component-specific instructions may be added at these locations:
 - Prefer existing libraries and project patterns; do not add dependencies or abstractions without a demonstrated need.
 - Keep changes focused on the requested task and preserve existing behavior unless a change explicitly requires otherwise.
 - Validate code changes with the relevant build and tests. If validation cannot run, report why.
+
+## Archive Scale Expectations
+
+Planned archive batches may contain tens of gigabytes of media and hundreds of thousands of images. When designing batch processing, catalog persistence, duplicate detection, or recovery, consider complexity in both item count and total bytes. Avoid per-item rewrites of the full catalog and unbounded in-memory collections when they make work grow quadratically or exceed practical memory. Prefer bounded-memory processing and persistence patterns that retain per-item recovery guarantees, and validate scale-sensitive choices with representative large-batch measurements.
