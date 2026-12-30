@@ -148,6 +148,8 @@ Page controls are discovered against the live UI. The UI language affects contro
 ## Phase 3: Delete and decide
 
 > **Decision update (2026-12-30):** the 29 items are also on the phone and the user accepts that they may be removed there. Device backup does not have to be off. `delete` takes the flag `--phone-copies-may-be-removed` in place of the typed backup confirmation. Progress 3.4 is waived, and 3.8 becomes "record what happened to the phone copies".
+>
+> **Decision update (2026-12-30): purge the test items** (user's request), replacing "no permanent deletion". After the trash run, `purge <manifest.json> --limit <n> --permanent` permanently deletes only the items the probe moved to trash, one by one, to free cloud storage. The trash is never emptied wholesale.
 
 ### Overview
 
@@ -251,28 +253,28 @@ None. Deleted items stay in trash for a limited period and can be restored there
 
 #### Automated
 
-- [x] 2.1 Probe builds
-- [x] 2.2 Matching self-test passes
+- [x] 2.1 Probe builds — b9382fd
+- [x] 2.2 Matching self-test passes — b9382fd
 
 #### Manual
 
-- [x] 2.3 `check` reports 20 of 20 verified
-- [x] 2.4 Altered manifest entry is reported as a mismatch
-- [x] 2.5 Nothing in the account changed after the check run
+- [x] 2.3 `check` reports 20 of 20 verified — b9382fd
+- [x] 2.4 Altered manifest entry is reported as a mismatch — b9382fd
+- [x] 2.5 Nothing in the account changed after the check run — b9382fd
 
 ### Phase 3: Delete and decide
 
 #### Automated
 
-- [ ] 3.1 Probe builds
-- [ ] 3.2 Matching self-test passes
-- [ ] 3.3 Evidence record exists
+- [x] 3.1 Probe builds
+- [x] 3.2 Matching self-test passes
+- [x] 3.3 Evidence record exists
 
 #### Manual
 
 - [ ] 3.4 Device backup confirmed off before the first deletion
-- [ ] 3.5 One item trashed, restored and removed again
-- [ ] 3.6 Remaining 19 items trashed in one unattended run
-- [ ] 3.7 Trash shows only the test items
-- [ ] 3.8 Phone copies of phone-taken items are still present
-- [ ] 3.9 User has decided what S-06 becomes
+- [x] 3.5 One item trashed, restored and removed again
+- [x] 3.6 Remaining 19 items trashed in one unattended run
+- [x] 3.7 Trash shows only the test items
+- [x] 3.8 Phone copies of phone-taken items are still present
+- [x] 3.9 User has decided what S-06 becomes

@@ -1,6 +1,6 @@
 ---
 project: "Yet Another Media Archive"
-version: 1
+version: 2
 status: draft
 created: 2026-12-30
 context_type: greenfield
@@ -55,6 +55,7 @@ Primary persona: a computer-literate person in a household who manages the media
 ### Cleanup
 - FR-006: User can choose years, and the app removes archived media from the phone for those years over a PC-to-phone connection. Priority: must-have
 - FR-007: User can choose years, and the app removes archived media from Google Photos for those years, identifying each exact item by the Google Photos link recorded in its metadata. Priority: must-have
+- FR-020: App can propose what to clean up first, comparing the space gained with the time required. Priority: must-have
 
 ### Progress and reporting
 - FR-008: App can show import progress as files done / total, plus an ETA. Priority: must-have
@@ -88,6 +89,8 @@ Inputs (user-facing): the bulk of media files and the path to the archive. Outpu
 2. After archiving, the app offers to remove archived media from the phone to free space, for the years the user chooses.
 3. After archiving, the app offers to clean up media in Google Photos, for the years the user chooses.
 
+Cleanup order: devices first, Google Photos last, because a device that still holds an item can upload it again. In Google Photos, removed items are permanently deleted soon afterwards rather than left in trash.
+
 ## Access Control
 
 Local profile; data lives on the device. No server, and the app has no accounts of its own. The user signs in with their Google account for Google Photos cleanup. Flat model: one profile, no roles.
@@ -102,5 +105,5 @@ Local profile; data lives on the device. No server, and the app has no accounts 
 
 ## Open Questions
 
-1. **Can FR-007 be delivered?** Google Photos has limited other apps to items they created themselves since March 2025, and no general delete was found. Removal by hand is possible, and the user will experiment with having the app replicate it, opening each item through its link. Undecided: the fallback if the experiment fails. Owner: user. Block: yes (for FR-007 and flow 3).
+1. Resolved (2026-12-30): **Can FR-007 be delivered?** Yes, by browser automation, shown on 29 test items (`google-photos-removal-evidence.md`). Still untested: whether links from a Takeout export open the right item, and large volumes.
 2. **What are the user stories and their acceptance criteria?** None were captured; at least the main import-to-cleanup path needs a Given/When/Then story. Owner: user. Block: no.
