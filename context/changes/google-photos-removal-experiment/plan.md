@@ -266,15 +266,15 @@ None. Deleted items stay in trash for a limited period and can be restored there
 
 #### Automated
 
-- [x] 3.1 Probe builds
-- [x] 3.2 Matching self-test passes
-- [x] 3.3 Evidence record exists
+- [x] 3.1 Probe builds — 50a8ee6
+- [x] 3.2 Matching self-test passes — 50a8ee6
+- [x] 3.3 Evidence record exists — 50a8ee6
 
 #### Manual
 
 - [ ] 3.4 Device backup confirmed off before the first deletion
-- [x] 3.5 One item trashed, restored and removed again
-- [x] 3.6 Remaining 19 items trashed in one unattended run
-- [x] 3.7 Trash shows only the test items
-- [x] 3.8 Phone copies of phone-taken items are still present
-- [x] 3.9 User has decided what S-06 becomes
+- [x] 3.5 One item trashed, restored and removed again — 50a8ee6
+- [x] 3.6 Remaining 19 items trashed in one unattended run — 50a8ee6
+- [x] 3.7 Trash shows only the test items — 50a8ee6
+- [x] 3.8 Phone copies of phone-taken items are still present — 50a8ee6
+- [x] 3.9 User has decided what S-06 becomes — 50a8ee6
