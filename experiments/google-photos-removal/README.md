@@ -52,3 +52,23 @@ To try the command on invented data:
 ```powershell
 dotnet run --project experiments/google-photos-removal -- manifest experiments/google-photos-removal/samples/links.txt "$env:TEMP\gp-sample-manifest.json"
 ```
+
+### check
+
+Opens every manifest link in the signed-in Chrome and reports `verified` when the address is the
+requested item and its photo or video has loaded. A missing item keeps its address and still shows
+the delete button, so the address alone is not enough. Checked with a Polish Google Photos UI. It only reads: nothing is clicked. Screenshots, the labels of the page controls and a log
+are written to a `check-<time>` folder next to the manifest. It stops at a sign-in or verification
+page.
+
+```powershell
+dotnet run --project experiments/google-photos-removal -- check "$data\manifest.json"
+```
+
+### self-test
+
+Tests the rule that decides whether the page on screen is the requested item.
+
+```powershell
+dotnet run --project experiments/google-photos-removal -- self-test
+```

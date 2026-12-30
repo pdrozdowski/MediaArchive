@@ -147,6 +147,8 @@ Page controls are discovered against the live UI. The UI language affects contro
 
 ## Phase 3: Delete and decide
 
+> **Decision update (2026-12-30):** the 29 items are also on the phone and the user accepts that they may be removed there. Device backup does not have to be off. `delete` takes the flag `--phone-copies-may-be-removed` in place of the typed backup confirmation. Progress 3.4 is waived, and 3.8 becomes "record what happened to the phone copies".
+
 ### Overview
 
 Move one test item to trash, then the remaining 19 unattended, and record the outcome.
@@ -236,27 +238,27 @@ None. Deleted items stay in trash for a limited period and can be restored there
 
 #### Automated
 
-- [x] 1.1 Probe builds
-- [x] 1.2 `manifest` on samples lists valid entries and reports invalid ones
-- [x] 1.3 Product build is unaffected
+- [x] 1.1 Probe builds — 76e67ab
+- [x] 1.2 `manifest` on samples lists valid entries and reports invalid ones — 76e67ab
+- [x] 1.3 Product build is unaffected — 76e67ab
 
 #### Manual
 
-- [ ] 1.4 Test album holds exactly 20 disposable items in the required mix
-- [x] 1.5 Manifest from the real export has 20 entries with links
+- [x] 1.4 Test album holds exactly 20 disposable items in the required mix — 76e67ab
+- [x] 1.5 Manifest from the real export has 20 entries with links — 76e67ab
 
 ### Phase 2: Open and verify without deleting
 
 #### Automated
 
-- [ ] 2.1 Probe builds
-- [ ] 2.2 Matching self-test passes
+- [x] 2.1 Probe builds
+- [x] 2.2 Matching self-test passes
 
 #### Manual
 
-- [ ] 2.3 `check` reports 20 of 20 verified
-- [ ] 2.4 Altered manifest entry is reported as a mismatch
-- [ ] 2.5 Nothing in the account changed after the check run
+- [x] 2.3 `check` reports 20 of 20 verified
+- [x] 2.4 Altered manifest entry is reported as a mismatch
+- [x] 2.5 Nothing in the account changed after the check run
 
 ### Phase 3: Delete and decide
 

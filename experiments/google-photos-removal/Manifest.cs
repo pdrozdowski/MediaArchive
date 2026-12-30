@@ -18,6 +18,12 @@ public static partial class Manifest
     [GeneratedRegex(@"\Ahttps://photos\.google\.com/photo/(?<id>[A-Za-z0-9_-]+)\z")]
     private static partial Regex PhotoLink();
 
+    public static List<ManifestEntry> Load(string manifestPath) =>
+        JsonSerializer.Deserialize<List<ManifestEntry>>(File.ReadAllText(manifestPath), JsonOptions) is
+            { Count: > 0 and <= MaxEntries } entries
+            ? entries
+            : throw new JsonException($"Expected 1 to {MaxEntries} items in {manifestPath}.");
+
     public static int Build(string linksPath, string manifestPath)
     {
         var entries = new List<ManifestEntry>();
