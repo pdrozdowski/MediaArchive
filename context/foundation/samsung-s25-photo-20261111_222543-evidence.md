@@ -6,7 +6,7 @@ Target: `20261111_222543.jpg` in `DCIM/Camera` on the connected Samsung Galaxy S
 
 A C# probe compiled inline with PowerShell used Windows `Shell.Application` COM automation to enumerate `This PC > S25 > Internal storage > DCIM > Camera`, find this exact filename, query the Windows Shell property columns, and copy the file into the local probe folder. This read was non-destructive.
 
-- Shell device name: `Urządzenie S25 użytkownika Pawel`
+- Shell device name: `<device name>`
 - Shell type: JPG File
 - MTP/Shell reported size: 2.41 MB (2,528,963 bytes)
 - Modified shown by Shell: 2026-11-11 22:25 (local display)
@@ -54,7 +54,7 @@ On the latest Shell retry, the user again heard a sound, saw no popup, and press
 
 ## Direct C# WPD deletion result
 
-A C# console probe using the Windows SDK's WPD COM interfaces (`IPortableDeviceManager`, `IPortableDevice`, `IPortableDeviceContent`, `IPortableDeviceProperties`, `IPortableDeviceKeyCollection`, `IPortableDevicePropVariantCollection`, and `IEnumPortableDeviceObjectIDs`) connected to the detected device `Urz?dzenie S25 u?ytkownika Pawel`. It recursively enumerated WPD object IDs and queried `WPD_OBJECT_NAME` / `WPD_OBJECT_ORIGINAL_FILE_NAME` only after checking each object's supported properties. It required exactly one filename match and a path ending in `DCIM/Camera/20261111_222543.jpg` before proceeding.
+A C# console probe using the Windows SDK's WPD COM interfaces (`IPortableDeviceManager`, `IPortableDevice`, `IPortableDeviceContent`, `IPortableDeviceProperties`, `IPortableDeviceKeyCollection`, `IPortableDevicePropVariantCollection`, and `IEnumPortableDeviceObjectIDs`) connected to the detected device `<device name>`. It recursively enumerated WPD object IDs and queried `WPD_OBJECT_NAME` / `WPD_OBJECT_ORIGINAL_FILE_NAME` only after checking each object's supported properties. It required exactly one filename match and a path ending in `DCIM/Camera/20261111_222543.jpg` before proceeding.
 
 - Matched object ID: `o5A9`
 - Matched path: `Pami?? wewn?trzna/DCIM/Camera/20261111_222543.jpg`

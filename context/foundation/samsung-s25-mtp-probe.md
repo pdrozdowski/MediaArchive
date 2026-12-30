@@ -72,7 +72,7 @@ The storage name filter above matches the Polish label observed on this PC (`Pam
 
 ## Observed result
 
-- `This PC` enumerated **Urządzenie S25 użytkownika Pawel** and local disk `C:`.
+- `This PC` enumerated **`<device name>`** and local disk `C:`.
 - The S25 exposed **Pamięć wewnętrzna** (internal storage).
 - Internal storage enumeration showed `DCIM`, `Pictures`, `Download`, and other folders.
 - `DCIM/Camera` returned photo and video filenames and Windows Shell's **Modified** detail.
