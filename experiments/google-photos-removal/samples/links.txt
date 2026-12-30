@@ -1,0 +1,16 @@
+# Invented links for trying out the manifest command. None of them exist.
+https://photos.google.com/photo/INVENTED-sample_0001
+  https://photos.google.com/photo/INVENTED-sample_0002  
+
+https://photos.google.com/photo/INVENTED-sample_0003
+
+# Duplicate of the first link
+https://photos.google.com/photo/INVENTED-sample_0001
+
+# Invalid lines
+not a link
+http://photos.google.com/photo/INVENTED-sample_0004
+https://photos.google.com/album/INVENTED-sample_0005
+https://photos.google.com/photo/
+https://photos.google.com/photo/INVENTED-sample_0006?key=value
+https://example.com/photo/INVENTED-sample_0007
