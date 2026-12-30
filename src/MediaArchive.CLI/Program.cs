@@ -4,7 +4,7 @@ return InspectionCommand.Run(args);
 
 internal static class InspectionCommand
 {
-    private const string Usage = "Usage: MediaArchive.CLI <inspect|archive> --input <zip-or-folder> [--input <zip-or-folder> ...] --staging-parent <path> --staging-name <name> --archive-root <path>\n       MediaArchive.CLI archive --resume <existing-staging-root> --input <zip-or-folder> [--input <zip-or-folder> ...] --archive-root <path>\n       MediaArchive.CLI browse --archive-root <path>";
+    private const string Usage = "Usage: MediaArchive.CLI <inspect|archive> --input <zip-or-folder> [--input <zip-or-folder> ...] --staging-root <path> --archive-root <path>\n       MediaArchive.CLI archive --resume <existing-staging-root> --input <zip-or-folder> [--input <zip-or-folder> ...] --archive-root <path>\n       MediaArchive.CLI browse --archive-root <path>";
 
     public static int Run(string[] args)
     {
@@ -39,7 +39,7 @@ internal static class InspectionCommand
 
         var stager = new BatchStager();
         var staging = request.ResumeRoot is null
-            ? stager.Stage(request.Inputs, request.StagingParent!, request.ArchiveRoot, request.StagingName!)
+            ? stager.Stage(request.Inputs, request.StagingRoot!, request.ArchiveRoot)
             : stager.Resume(request.Inputs, request.ResumeRoot, request.ArchiveRoot);
         var inspection = new BatchInspector().Inspect(staging, request.ArchiveRoot);
         if (request.Command == "archive")
@@ -118,7 +118,7 @@ internal static class InspectionCommand
 
     private static bool TryParse(string[] args, out ArchiveRequest request, out string error)
     {
-        request = new("", [], null, null, null, "");
+        request = new("", [], null, null, "");
         if (args.Length == 0 || args[0] is not ("inspect" or "archive"))
         {
             error = "Expected 'inspect' or 'archive'.";
@@ -126,8 +126,7 @@ internal static class InspectionCommand
         }
         var command = args[0];
         var inputs = new List<string>();
-        string? stagingParent = null;
-        string? stagingName = null;
+        string? stagingRoot = null;
         string? resumeRoot = null;
         string? archiveRoot = null;
 
@@ -144,8 +143,7 @@ internal static class InspectionCommand
             switch (option)
             {
                 case "--input": inputs.Add(value); break;
-                case "--staging-parent": if (stagingParent is not null) return Duplicate(option, out error); stagingParent = value; break;
-                case "--staging-name": if (stagingName is not null) return Duplicate(option, out error); stagingName = value; break;
+                case "--staging-root": if (stagingRoot is not null) return Duplicate(option, out error); stagingRoot = value; break;
                 case "--resume": if (resumeRoot is not null) return Duplicate(option, out error); resumeRoot = value; break;
                 case "--archive-root": if (archiveRoot is not null) return Duplicate(option, out error); archiveRoot = value; break;
                 default: error = $"Unknown option '{option}'."; return false;
@@ -160,22 +158,22 @@ internal static class InspectionCommand
 
         if (resumeRoot is not null)
         {
-            if (command != "archive" || stagingParent is not null || stagingName is not null)
+            if (command != "archive" || stagingRoot is not null)
             {
-                error = "--resume is supported only by archive and cannot be combined with --staging-parent or --staging-name.";
+                error = "--resume is supported only by archive and cannot be combined with --staging-root.";
                 return false;
             }
-            request = new(command, inputs, null, null, resumeRoot, archiveRoot);
+            request = new(command, inputs, null, resumeRoot, archiveRoot);
             error = "";
             return true;
         }
 
-        if (string.IsNullOrWhiteSpace(stagingParent) || string.IsNullOrWhiteSpace(stagingName))
+        if (string.IsNullOrWhiteSpace(stagingRoot))
         {
-            error = "--staging-parent and --staging-name are required for a new batch.";
+            error = "--staging-root is required for a new batch.";
             return false;
         }
-        request = new(command, inputs, stagingParent, stagingName, null, archiveRoot);
+        request = new(command, inputs, stagingRoot, null, archiveRoot);
         error = "";
         return true;
     }
@@ -194,7 +192,7 @@ internal static class InspectionCommand
         catch (ArgumentException) { return false; }
     }
 
-    private sealed record ArchiveRequest(string Command, List<string> Inputs, string? StagingParent, string? StagingName, string? ResumeRoot, string ArchiveRoot);
+    private sealed record ArchiveRequest(string Command, List<string> Inputs, string? StagingRoot, string? ResumeRoot, string ArchiveRoot);
 
     private static bool Duplicate(string option, out string error)
     {
