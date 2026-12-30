@@ -2,6 +2,7 @@
 **/obj/
 **/.serena/
 **/.codex/
+**/.claude/
 **/.agents/
 **/.venv/
 
